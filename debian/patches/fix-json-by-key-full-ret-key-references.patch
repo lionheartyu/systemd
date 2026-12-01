@@ -1,0 +1,72 @@
+From 2d3c782da210a2a31cdb827e7b2ab4442d443c27 Mon Sep 17 00:00:00 2001
+From: Stephan Lipp <stephan@adalogics.com>
+Date: Mon, 30 Nov 2026 12:11:26 +0100
+Subject: [PATCH] sd-json: fix ret_key of sd_json_variant_by_key_full() for
+ references
+
+For objects that are references to another object, as objects embedded
+in other objects are, sd_json_variant_by_key_full() looked the key up
+with sd_json_variant_by_key() and left ret_key unset.
+
+user_group_record_mangle() uses the key to build the record it returns
+with USER_RECORD_STRIP_REGULAR. Cloning a user record embedded in
+another JSON object with such flags, e.g. in user_record_masked_equal(),
+thus passed an uninitialized pointer to sd_json_variant_new_object(),
+and crashed if the record had a perMachine section. Found by fuzzing.
+
+Follow-up for cd0b6c53901e ("json: add a nice JSON parser")
+
+[v255 backport note: the JSON implementation still lives in src/shared/json.c
+ and uses the internal JsonVariant API, so sd_json_variant_by_key_full() is
+ mapped to json_variant_by_key_full(), sd_json_parse() to json_parse() and
+ the SD_JSON_VARIANT_* types to JSON_VARIANT_*. The new test uses the
+ assert_se() style of src/test/test-json.c in this version.]
+
+---
+diff --git a/src/shared/json.c b/src/shared/json.c
+index 06c9e850..022585fa 100644
+--- a/src/shared/json.c
++++ b/src/shared/json.c
+@@ -1260,7 +1260,7 @@ JsonVariant *json_variant_by_key_full(JsonVariant *v, const char *key, JsonVaria
+         if (v->type != JSON_VARIANT_OBJECT)
+                 goto mismatch;
+         if (v->is_reference)
+-                return json_variant_by_key(v->reference, key);
++                return json_variant_by_key_full(v->reference, key, ret_key);
+ 
+         if (v->sorted) {
+                 size_t a = 0, b = v->n_elements/2;
+diff --git a/src/test/test-json.c b/src/test/test-json.c
+index c120a702..0106c03d 100644
+--- a/src/test/test-json.c
++++ b/src/test/test-json.c
+@@ -813,4 +813,29 @@ TEST(json_dispatch) {
+         assert_se(foobar.l == INT16_MIN);
+ }
+ 
++TEST(by_key_full) {
++        _cleanup_(json_variant_unrefp) JsonVariant *v = NULL;
++
++        /* An object embedded in the other one is stored as a reference to the original, check that the
++         * key is returned for those too, for both the sorted and the unsorted lookup */
++        FOREACH_STRING(s, "{\"outer\":{\"a\":1,\"b\":2}}", "{\"outer\":{\"b\":2,\"a\":1}}") {
++                JsonVariant *inner, *e, *k;
++
++                v = json_variant_unref(v);
++                assert_se(json_parse(s, /* flags= */ 0, &v, /* ret_line= */ NULL, /* ret_column= */ NULL) >= 0);
++
++                assert_se(inner = json_variant_by_key(v, "outer"));
++
++                k = NULL;
++                assert_se(e = json_variant_by_key_full(inner, "a", &k));
++                assert_se(json_variant_unsigned(e) == 1U);
++                assert_se(k);
++                assert_se(streq(json_variant_string(k), "a"));
++
++                k = inner;
++                assert_se(!json_variant_by_key_full(inner, "c", &k));
++                assert_se(!k);
++        }
++}
++
+ DEFINE_TEST_MAIN(LOG_DEBUG);
