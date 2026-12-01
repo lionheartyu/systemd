@@ -1,0 +1,21 @@
+Description: Link resolved tests with the dependencies used by resolved sources
+ The resolved test template can compile resolved source files. In that case it
+ needs the same crypto and TLS libraries as systemd-resolved, including OpenSSL
+ when DNS over TLS uses the OpenSSL backend.
+Forwarded: not-needed
+
+Index: systemd/src/resolve/meson.build
+===================================================================
+--- systemd.orig/src/resolve/meson.build
++++ systemd/src/resolve/meson.build
+@@ -133,7 +133,9 @@ resolve_common_template = {
+                 libm,
+         ],
+ }
+-resolve_test_template = test_template + resolve_common_template
++resolve_test_template = test_template + resolve_common_template + {
++        'dependencies' : systemd_resolved_dependencies,
++}
+ resolve_fuzz_template = fuzz_template + resolve_common_template
+ 
+ executables += [

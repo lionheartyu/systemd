@@ -1,3 +1,10 @@
+systemd (255.2-4deepin88) unstable; urgency=medium
+
+  * Link resolved tests with the crypto and TLS libraries required when
+    they include daemon sources.
+
+ -- dongshengyuan <dongshengyuan@uniontech.com>  Tue, 01 Dec 2026 16:40:46 +0800
+
 systemd (255.2-4deepin87) unstable; urgency=medium
 
   * Fix test-sysusers failing when built from the source package: the
