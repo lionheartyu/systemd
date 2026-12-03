@@ -402,3 +402,6 @@ fix-fd-util-identify-root-by-actual-root-mount.patch
 fix-dbus-workingdirectory-empty-string-assert.patch
 add-mn_CN-translation.patch
 fix-resolved-tests-link-dependencies.patch
+test-time-util-handle-historical-timezone-abbreviations.patch
+test-execute-skip-unavailable-namespaces.patch
+fix-fsckd-documentation-version-history.patch

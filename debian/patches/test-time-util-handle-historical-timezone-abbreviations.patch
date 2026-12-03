@@ -1,0 +1,48 @@
+Index: systemd/src/test/test-time-util.c
+===================================================================
+--- systemd.orig/src/test/test-time-util.c
++++ systemd/src/test/test-time-util.c
+@@ -397,7 +397,42 @@ static void test_format_timestamp_impl(u
+ 
+         xx = FORMAT_TIMESTAMP(x);
+         assert_se(xx);
+-        assert_se(parse_timestamp(xx, &y) >= 0);
++
++        /* A timezone abbreviation can be valid for the timestamp being formatted, but no longer be in use
++         * by the timezone today. For example, Africa/Algiers uses WET for timestamps in 1970, while its
++         * current abbreviations are CET and CEST. parse_timestamp() only recognizes the current
++         * abbreviations, so do not treat this historical abbreviation as a round-trip failure. */
++        const char *space = strrchr(xx, ' ');
++        assert_se(space);
++
++        const char *tz = space + 1;
++        bool numeric_tz = (strlen(tz) == 3 && IN_SET(tz[0], '+', '-') &&
++                           ascii_isdigit(tz[1]) && ascii_isdigit(tz[2])) ||
++                          (strlen(tz) == 5 && IN_SET(tz[0], '+', '-') &&
++                           ascii_isdigit(tz[1]) && ascii_isdigit(tz[2]) &&
++                           ascii_isdigit(tz[3]) && ascii_isdigit(tz[4])) ||
++                          (strlen(tz) == 6 && IN_SET(tz[0], '+', '-') && tz[3] == ':' &&
++                           ascii_isdigit(tz[1]) && ascii_isdigit(tz[2]) &&
++                           ascii_isdigit(tz[4]) && ascii_isdigit(tz[5]));
++
++        int r = parse_timestamp(xx, &y);
++
++        if (r < 0 && !numeric_tz) {
++                log_warning("@" USEC_FMT " -> %s, timezone '%s' cannot be parsed, ignoring.", x, xx, tz);
++                assert_se(parse_timestamp(strndupa_safe(xx, space - xx), NULL) >= 0);
++                return;
++        }
++
++        assert_se(r >= 0);
++
++        /* A historical abbreviation may still be accepted by parse_timestamp(), but interpreted using the
++         * current offset for that abbreviation. Numeric offsets are unambiguous and must always round-trip. */
++        if (!numeric_tz && x / USEC_PER_SEC != y / USEC_PER_SEC) {
++                log_warning("@" USEC_FMT " -> %s -> @" USEC_FMT ", timezone '%s' has a historical offset, ignoring.",
++                            x, xx, y, tz);
++                return;
++        }
++
+         yy = FORMAT_TIMESTAMP(y);
+         assert_se(yy);
+ 

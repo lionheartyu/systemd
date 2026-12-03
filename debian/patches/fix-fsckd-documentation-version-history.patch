@@ -1,0 +1,39 @@
+Index: systemd/man/systemd-fsckd.service.xml
+===================================================================
+--- systemd.orig/man/systemd-fsckd.service.xml
++++ systemd/man/systemd-fsckd.service.xml
+@@ -89,18 +89,21 @@
+         <varlistentry>
+           <term><literal>&lt;num_devices&gt;</literal></term>
+           <listitem><para>the current number of devices
+-          being checked (int)</para></listitem>
++          being checked (int)</para>
++          <xi:include href="version-info.xml" xpointer="v219"/></listitem>
+         </varlistentry>
+         <varlistentry>
+           <term><literal>&lt;progress&gt;</literal></term>
+           <listitem><para>the current minimum percentage of
+-          all devices being checking (float, from 0 to 100)</para></listitem>
++          all devices being checking (float, from 0 to 100)</para>
++          <xi:include href="version-info.xml" xpointer="v219"/></listitem>
+         </varlistentry>
+         <varlistentry>
+           <term><literal>&lt;string&gt;</literal></term>
+           <listitem><para>a translated message ready to be displayed
+           by the plymouth theme displaying the data above. It can be overridden
+-          by themes supporting i18n.</para></listitem>
++          by themes supporting i18n.</para>
++          <xi:include href="version-info.xml" xpointer="v219"/></listitem>
+         </varlistentry>
+       </variablelist>
+     </para>
+@@ -114,7 +117,8 @@
+           by the plymouth theme indicating that Control+C can be used to cancel
+           current checks. It can be overridden (matching only
+           <literal>fsckd-cancel-msg</literal> prefix)
+-          by themes supporting i18n.</para></listitem>
++          by themes supporting i18n.</para>
++          <xi:include href="version-info.xml" xpointer="v219"/></listitem>
+         </varlistentry>
+       </variablelist>
+     </para>

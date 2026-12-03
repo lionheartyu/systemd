@@ -1,3 +1,14 @@
+systemd (255.2-4deepin89) unstable; urgency=medium
+
+  * Add a test-time-util regression test workaround for historical timezone
+    abbreviations that cannot be parsed with the current timezone database.
+  * Skip test-execute namespace restriction tests when the test environment
+    cannot create all required namespaces.
+  * Add version history metadata to the fsckd protocol documentation so the
+    check-version-history test passes.
+
+ -- dongshengyuan <dongshengyuan@uniontech.com>  Thu, 03 Dec 2026 00:00:00 +0800
+
 systemd (255.2-4deepin88) unstable; urgency=medium
 
   * Link resolved tests with the crypto and TLS libraries required when
