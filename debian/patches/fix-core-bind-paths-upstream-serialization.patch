@@ -1,0 +1,27 @@
+Description: Match upstream bind mount serialization escaping
+ The bind mount serialization format already quotes the complete entry.
+ Escape colons and literal double quotes in the paths as upstream does;
+ whitespace inside the outer quotes does not need another escape layer.
+ This keeps serialization in sync with the upstream bind mount parser.
+Origin: upstream, commit:507ba1e51c8b46fc89dff2b623af98a4386359fa
+Author: dongshengyuan <dongshengyuan@uniontech.com>
+Forwarded: not-needed
+
+Index: systemd/src/core/execute-serialize.c
+===================================================================
+--- systemd.orig/src/core/execute-serialize.c
++++ systemd/src/core/execute-serialize.c
+@@ -2263,11 +2263,11 @@ static int exec_context_serialize(const
+         FOREACH_ARRAY(mount, c->bind_mounts, c->n_bind_mounts) {
+                 _cleanup_free_ char *src_escaped = NULL, *dst_escaped = NULL;
+ 
+-                src_escaped = shell_escape(mount->source, ":\"" WHITESPACE);
++                src_escaped = shell_escape(mount->source, ":\"");
+                 if (!src_escaped)
+                         return log_oom_debug();
+ 
+-                dst_escaped = shell_escape(mount->destination, ":\"" WHITESPACE);
++                dst_escaped = shell_escape(mount->destination, ":\"");
+                 if (!dst_escaped)
+                         return log_oom_debug();
+ 

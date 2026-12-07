@@ -1,0 +1,69 @@
+Description: Fix RestrictNamespaces= test units
+ Supply an explicit command to unshare so the tests exit after checking
+ namespace creation, and correct the "user" namespace name in the merge
+ test. This keeps the test units independent of the diagnostic helper used
+ while investigating namespace failures.
+Author: dongshengyuan <dongshengyuan@uniontech.com>
+Forwarded: not-needed
+
+Index: systemd/test/test-execute/exec-restrictnamespaces-merge-all.service
+===================================================================
+--- systemd.orig/test/test-execute/exec-restrictnamespaces-merge-all.service
++++ systemd/test/test-execute/exec-restrictnamespaces-merge-all.service
+@@ -5,5 +5,5 @@ Description=Test merging RestrictNamespa
+ [Service]
+ RestrictNamespaces=mnt pid cgroup net uts ipc user
+ RestrictNamespaces=net
+-ExecStart=unshare -m -u -i -n -p -f
++ExecStart=unshare -m -u -i -n -p -f /bin/true
+ Type=oneshot
+Index: systemd/test/test-execute/exec-restrictnamespaces-merge-and.service
+===================================================================
+--- systemd.orig/test/test-execute/exec-restrictnamespaces-merge-and.service
++++ systemd/test/test-execute/exec-restrictnamespaces-merge-and.service
+@@ -4,7 +4,7 @@ Description=Test merging RestrictNamespa
+ 
+ [Service]
+ RestrictNamespaces=mnt pid
+-RestrictNamespaces=~mnt usr
+-ExecStart=unshare -p -f
+-ExecStart=sh -c '! unshare -m -u -i -n'
++RestrictNamespaces=~mnt user
++ExecStart=unshare -p -f /bin/true
++ExecStart=sh -c '! unshare -m -u -i -n /bin/true'
+ Type=oneshot
+Index: systemd/test/test-execute/exec-restrictnamespaces-merge-or.service
+===================================================================
+--- systemd.orig/test/test-execute/exec-restrictnamespaces-merge-or.service
++++ systemd/test/test-execute/exec-restrictnamespaces-merge-or.service
+@@ -5,6 +5,6 @@ Description=Test merging RestrictNamespa
+ [Service]
+ RestrictNamespaces=mnt pid
+ RestrictNamespaces=mnt uts
+-ExecStart=unshare -m -u -p -f
+-ExecStart=sh -c '! unshare -u -i -n'
++ExecStart=unshare -m -u -p -f /bin/true
++ExecStart=sh -c '! unshare -u -i -n /bin/true'
+ Type=oneshot
+Index: systemd/test/test-execute/exec-restrictnamespaces-mnt.service
+===================================================================
+--- systemd.orig/test/test-execute/exec-restrictnamespaces-mnt.service
++++ systemd/test/test-execute/exec-restrictnamespaces-mnt.service
+@@ -4,5 +4,5 @@ Description=Test RestrictNamespaces=mnt
+ 
+ [Service]
+ RestrictNamespaces=mnt
+-ExecStart=unshare -m
++ExecStart=unshare -m /bin/true
+ Type=oneshot
+Index: systemd/test/test-execute/exec-restrictnamespaces-no.service
+===================================================================
+--- systemd.orig/test/test-execute/exec-restrictnamespaces-no.service
++++ systemd/test/test-execute/exec-restrictnamespaces-no.service
+@@ -4,5 +4,5 @@ Description=Test RestrictNamespaces=no
+ 
+ [Service]
+ RestrictNamespaces=no
+-ExecStart=unshare -m -u -i -n -p -f
++ExecStart=unshare -m -u -i -n -p -f /bin/true
+ Type=oneshot

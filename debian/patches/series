@@ -405,3 +405,5 @@ fix-resolved-tests-link-dependencies.patch
 test-time-util-handle-historical-timezone-abbreviations.patch
 test-execute-skip-unavailable-namespaces.patch
 fix-fsckd-documentation-version-history.patch
+test-execute-fix-restrictnamespaces-units.patch
+fix-core-bind-paths-upstream-serialization.patch
