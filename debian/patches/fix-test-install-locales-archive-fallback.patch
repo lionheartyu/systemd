@@ -1,0 +1,26 @@
+Index: systemd/test/test-functions
+===================================================================
+--- systemd.orig/test/test-functions
++++ systemd/test/test-functions
+@@ -2323,3 +2323,20 @@
+     else
+-        inst_recursive /usr/lib/locale/C.*8 /usr/lib/locale/en_*8
++        # Locale generators may store locales in a single archive instead of
++        # separate directories.
++        local locale
++        local -a locale_dirs=()
++        local have_english_locale=
++        for locale in /usr/lib/locale/C.*8 /usr/lib/locale/en_*8; do
++            [[ -d "$locale" ]] || continue
++            locale_dirs+=("$locale")
++            [[ ${locale##*/} == en_* ]] && have_english_locale=yes
++        done
++
++        if ! ((${#locale_dirs[@]})) || ! inst_recursive "${locale_dirs[@]}" ||
++                ! get_bool "$have_english_locale"; then
++            if ! image_install /usr/lib/locale/locale-archive; then
++                dfatal "Failed to install required locales"
++                exit 1
++            fi
++        fi
+     fi

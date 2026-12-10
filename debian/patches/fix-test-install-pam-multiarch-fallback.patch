@@ -1,0 +1,40 @@
+Description: Install PAM modules from multiarch directories in test images
+ Debian and UOS may keep PAM modules in architecture-specific directories,
+ while the test image expects them under /usr/lib/security. Copy the modules
+ there as a fallback when pam_unix.so was not installed by the standard paths.
+Forwarded: not-needed
+
+Index: systemd/test/test-functions
+===================================================================
+--- systemd.orig/test/test-functions
++++ systemd/test/test-functions
+@@ -2259,3 +2259,29 @@ install_pam() {
++    # Some Debian systems keep PAM modules in the multiarch directory while
++    # libpam still looks in /usr/lib/security. Preserve the normal layout above
++    # and use the compatibility path only when the module directory does not
++    # provide pam_unix.so.
++    if get_bool "$LOOKS_LIKE_DEBIAN" && type -p dpkg-architecture &>/dev/null &&
++            [[ -d /usr/lib/security && ! -e /usr/lib/security/pam_unix.so ]]; then
++        local multiarch_security_dir="/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/security"
++        while read -r file; do
++            inst "$file" "/usr/lib/security/${file##*/}"
++        done < <(find /usr/lib/security "$multiarch_security_dir" -xtype f 2>/dev/null)
++    fi
++
++    # UOS stores PAM modules in a multiarch directory which is not covered by
++    # the standard paths above. Keep the regular installation logic intact and
++    # use this fallback only if it did not install pam_unix.so in the location
++    # expected by libpam.
++    if [[ "$ID" == uos && ! -e "${initdir:?}/usr/lib/security/pam_unix.so" ]]; then
++        local d
++        for d in /usr/lib/*/security /lib/*/security; do
++            [[ -d "$d" ]] || continue
++            while read -r file; do
++                inst "$file" "/usr/lib/security/${file##*/}"
++            done < <(find "$d" -xtype f)
++        done
++    fi
++
+     # pam_unix depends on unix_chkpwd.
+     # see http://www.linux-pam.org/Linux-PAM-html/sag-pam_unix.html
+     image_install -o unix_chkpwd
