@@ -1,0 +1,27 @@
+Description: Fix object field when logging analyzed conditions
+ Supply the unit log field alongside the unit name so logging the result of
+ systemd-analyze condition does not assert when formatting the journal header.
+Origin: upstream, https://github.com/systemd/systemd/commit/b8980528c00061741e0119e1940915d5c90ec522
+Forwarded: not-needed
+
+Index: systemd/src/analyze/analyze-condition.c
+===================================================================
+--- systemd.orig/src/analyze/analyze-condition.c
++++ systemd/src/analyze/analyze-condition.c
+@@ -56,2 +56,3 @@ static int log_helper(void *userdata, in
+         Unit *u = ASSERT_PTR(userdata);
++        Manager *m = ASSERT_PTR(u->manager);
+         va_list ap;
+@@ -63,8 +64,8 @@ static int log_helper(void *userdata, in
+         va_start(ap, format);
+         r = log_object_internalv(level, error, file, line, func,
+-                                 NULL,
+-                                 u->id,
+-                                 NULL,
+-                                 NULL,
++                                 /* object_field = */ m->unit_log_field,
++                                 /* object = */ u->id,
++                                 /* extra_field = */ NULL,
++                                 /* extra = */ NULL,
+                                  format, ap);
+         va_end(ap);
