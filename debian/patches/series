@@ -411,3 +411,4 @@ fix-test-install-pam-multiarch-fallback.patch
 fix-test-install-locales-archive-fallback.patch
 fix-resize-fs-ext4-minimum-32m.patch
 fix-test-install-dm-udev-rules-by-availability.patch
+fix-test-install-lvm-udev-rules-by-availability.patch

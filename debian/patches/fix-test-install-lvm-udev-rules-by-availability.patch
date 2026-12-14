@@ -1,0 +1,18 @@
+Description: Select installed LVM udev rules for test images
+ UOS installs 56-lvm.rules and 69-lvm.rules but is not identified as
+ Debian-like. Select the rules by their available names so TEST-64 does
+ not try to install the removed lvm2-activation-generator.
+Forwarded: not-needed
+
+Index: systemd/test/test-functions
+===================================================================
+--- systemd.orig/test/test-functions
++++ systemd/test/test-functions
+@@ -1178 +1178,2 @@ install_lvm() {
+-    if get_bool "$LOOKS_LIKE_DEBIAN"; then
++    # Match the rule names installed by LVM, regardless of the distribution ID.
++    if [[ -f /lib/udev/rules.d/56-lvm.rules || -f /etc/udev/rules.d/56-lvm.rules ]]; then
+@@ -1191 +1192,2 @@ install_lvm() {
+-    if [[ -f "/lib/udev/rules.d/69-${rule_prefix}lvm.rules" ]]; then
++    if [[ -f "/lib/udev/rules.d/69-${rule_prefix}lvm.rules" ||
++          -f "/etc/udev/rules.d/69-${rule_prefix}lvm.rules" ]]; then
