@@ -414,3 +414,4 @@ fix-test-install-dm-udev-rules-by-availability.patch
 fix-test-install-lvm-udev-rules-by-availability.patch
 fix-analyze-condition-object-field.patch
 test-shutdown-expect-no-wall-broadcast.patch
+fix-test-70-tpm2-repart-image-size.patch

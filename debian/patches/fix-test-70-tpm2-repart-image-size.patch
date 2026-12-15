@@ -1,0 +1,14 @@
+Index: systemd/test/units/testsuite-70.cryptsetup.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-70.cryptsetup.sh
++++ systemd/test/units/testsuite-70.cryptsetup.sh
+@@ -210,7 +210,8 @@ Format=ext4
+ CopyFiles=/tmp/dditest:/
+ Encrypt=tpm2
+ EOF
+-    PASSWORD=passphrase systemd-repart --tpm2-device-key=/tmp/srk.pub --definitions=/tmp/dditest --empty=create --size=50M /tmp/dditest.raw --tpm2-pcrs=
++    # Avoid loading the system PCR public key and leave enough space for the minimum ext4 filesystem.
++    PASSWORD=passphrase systemd-repart --tpm2-device-key=/tmp/srk.pub --tpm2-public-key-pcrs= --definitions=/tmp/dditest --empty=create --size=80M /tmp/dditest.raw --tpm2-pcrs=
+     DEVICE="$(systemd-dissect --attach /tmp/dditest.raw)"
+     systemd-cryptsetup attach dditest "$DEVICE"p1 - tpm2-device=auto,headless=yes
+     mkdir /tmp/dditest.mnt
