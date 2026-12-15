@@ -1,0 +1,47 @@
+Description: Expect no shutdown wall messages in TEST-69
+ The UOS logind and systemctl patches disable shutdown wall broadcasts by
+ default. Verify that scheduling, cancelling, and carrying out a reboot do
+ not broadcast to another terminal, while still checking the shutdown state
+ and successful reboot.
+Forwarded: not-needed
+
+Index: systemd/test/test-shutdown.py
+===================================================================
+--- systemd.orig/test/test-shutdown.py
++++ systemd/test/test-shutdown.py
+@@ -10,0 +11,9 @@
++
++
++WALL_MESSAGE = (r'Broadcast message from|The system will reboot at|'
++                r'System shutdown has been cancelled|The system will reboot now!')
++
++
++def expect_no_broadcast(console):
++    if console.expect([WALL_MESSAGE, pexpect.TIMEOUT], 2) == 0:
++        raise AssertionError(f'unexpected shutdown broadcast: {console.after}')
+@@ -43,5 +51,0 @@
+-        console.sendline('tty')
+-        console.expect(r'/dev/(pts/\d+)')
+-        pty = console.match.group(1)
+-        logger.info("window 1 at line %s", pty)
+-
+@@ -56,3 +60,2 @@
+-        logger.info("verify broadcast message")
+-        console.expect(f'Broadcast message from root@H on {pty}', 2)
+-        console.expect(f'The system will reboot at {date}', 2)
++        logger.info("verify scheduled reboot does not broadcast")
++        expect_no_broadcast(console)
+@@ -68 +71,4 @@
+-        console.expect('System shutdown has been cancelled', 2)
++        logger.info("verify cancellation does not broadcast")
++        expect_no_broadcast(console)
++        console.sendline('shutdown --show')
++        console.expect('No scheduled shutdown.', 2)
+@@ -74,2 +79,0 @@
+-        console.expect("The system will reboot now!", 12)
+-
+@@ -77,2 +81,2 @@
+-
+-        console.expect('H login: ', 60)
++        if console.expect([WALL_MESSAGE, 'H login: '], 60) == 0:
++            raise AssertionError(f'unexpected shutdown broadcast: {console.after}')
