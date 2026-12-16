@@ -439,3 +439,5 @@ fix-resolved-dotls-resume-unverified-session.patch
 fix-seccomp-otmpfile-suid-sgid-bypass.patch
 fix-dhcp-client-receive-dhcpnak-while-renewing.patch
 fix-json-by-key-full-ret-key-references.patch
+test-54-install-dmi-sysfs.patch
+test-54-initramfs-tools-credential-hook.patch

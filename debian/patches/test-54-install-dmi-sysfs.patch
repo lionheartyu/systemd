@@ -1,0 +1,11 @@
+Index: systemd/test/TEST-54-CREDS/test.sh
+===================================================================
+--- systemd.orig/test/TEST-54-CREDS/test.sh
++++ systemd/test/TEST-54-CREDS/test.sh
+@@ -37,5 +37,3 @@ test_append_files() {
+     instmods qemu_fw_cfg
+-    if get_bool "$LOOKS_LIKE_SUSE"; then
+-        instmods dmi-sysfs
+-    fi
++    instmods dmi-sysfs
+     generate_module_dependencies
