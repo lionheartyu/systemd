@@ -1,0 +1,8 @@
+Index: systemd/test/TEST-74-AUX-UTILS/test.sh
+===================================================================
+--- systemd.orig/test/TEST-74-AUX-UTILS/test.sh
++++ systemd/test/TEST-74-AUX-UTILS/test.sh
+@@ -13,0 +14,3 @@ test_append_files() {
++    instmods autofs4
++    generate_module_dependencies
++

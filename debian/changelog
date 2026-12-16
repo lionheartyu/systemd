@@ -1,3 +1,12 @@
+systemd (255.2-4deepin97) unstable; urgency=medium
+
+  * Install the autofs4 kernel module and regenerate module dependencies in
+    the TEST-74-AUX-UTILS test image. This enables the automount subtests
+    to run when autofs4 is available on the host kernel. TEST-74-AUX-UTILS
+    passes with this change.
+
+ -- dongshengyuan <dongshengyuan@uniontech.com>  Wed, 16 Dec 2026 13:40:49 +0800
+
 systemd (255.2-4deepin96) unstable; urgency=medium
 
   * Backport the upstream TEST-70-TPM2 adjustment: use an 80 MiB repart
