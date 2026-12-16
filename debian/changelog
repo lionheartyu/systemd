@@ -1,3 +1,13 @@
+systemd (255.2-4deepin99) unstable; urgency=medium
+
+  * Fix TEST-54-CREDS on UOS by installing the dmi-sysfs module in the test
+    image and adding an initramfs-tools local-bottom hook to provide the
+    initrd credential. Repack the existing initrd with the hook while
+    preserving its early cpio archives, so the test can verify that systemd
+    imports the credential after switching to the real root.
+
+ -- dongshengyuan <dongshengyuan@uniontech.com>  Fri, 18 Dec 2026 11:02:01 +0800
+
 systemd (255.2-4deepin98) unstable; urgency=medium
 
   * Integrate backport PRs #477-#498, #500 (23 patches; #499 already merged in
