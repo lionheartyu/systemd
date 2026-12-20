@@ -1,3 +1,10 @@
+systemd (255.2-4deepin100) unstable; urgency=medium
+
+  * Fix false Google VM detection on physical Chromebooks by matching the
+    Google Compute Engine DMI prefix. This restores suspend in Deepin.
+
+ -- Pascal Stöfelz <56412170+stoefelz@users.noreply.github.com>  Mon, 21 Dec 2026 18:45:31 +0100
+
 systemd (255.2-4deepin99) unstable; urgency=medium
 
   * Fix TEST-54-CREDS on UOS by installing the dmi-sysfs module in the test

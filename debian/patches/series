@@ -441,3 +441,4 @@ fix-dhcp-client-receive-dhcpnak-while-renewing.patch
 fix-json-by-key-full-ret-key-references.patch
 test-54-install-dmi-sysfs.patch
 test-54-initramfs-tools-credential-hook.patch
+fix-detect-virt-google-dmi-prefix.patch

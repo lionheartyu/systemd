@@ -1,0 +1,18 @@
+Description: Avoid detecting physical Google Chromebooks as Google VMs
+ Match the Google Compute Engine DMI prefix used by upstream so physical
+ Chromebooks with the Google manufacturer string are not detected as VMs.
+Author: Pascal Stöfelz <56412170+stoefelz@users.noreply.github.com>
+Forwarded: not-needed
+Last-Update: 2026-12-21
+
+--- a/src/basic/virt.c
++++ b/src/basic/virt.c
+@@ -180,7 +180,7 @@
+                 { "Xen",                  VIRTUALIZATION_XEN       },
+                 { "Bochs",                VIRTUALIZATION_BOCHS     },
+                 { "Parallels",            VIRTUALIZATION_PARALLELS },
+-                { "Google",               VIRTUALIZATION_GOOGLE    },
++                { "Google Compute Engine", VIRTUALIZATION_GOOGLE    },
+                 /* https://wiki.freebsd.org/bhyve */
+                 { "BHYVE",                VIRTUALIZATION_BHYVE     },
+                 { "Hyper-V",              VIRTUALIZATION_MICROSOFT },
