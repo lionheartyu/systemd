@@ -1,0 +1,171 @@
+Description: Add TEST-35 assertions for mapped logind functions
+Forwarded: no
+
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -325,0 +326,1 @@ static void check_session_properties(sd_
++        check_lookup_name(bus, "GetSession", s->id, s->path);
+@@ -592,0 +594,5 @@ static void check_hints(sd_bus *bus, Tes
++                uint64_t cleared_before = now(CLOCK_MONOTONIC);
++                assert_se(bus_call_method(bus, &object, "SetIdleHint", NULL, NULL, "b", false) >= 0);
++                check_bool(bus, &object, "IdleHint", false);
++                uint64_t cleared_stamp = get_u64(bus, &object, "IdleSinceHintMonotonic");
++                assert_se(cleared_stamp >= cleared_before && cleared_stamp <= now(CLOCK_MONOTONIC));
+@@ -603,0 +610,2 @@ static void check_hints(sd_bus *bus, Tes
++        assert_se(get_u64(bus, &user, "IdleSinceHint") >= realtime);
++        assert_se(get_u64(bus, &user, "IdleSinceHintMonotonic") >= before);
+@@ -839,0 +848,1 @@ static void check_manager_properties(sd_
++        /* GetAll verifies property presence and valid D-Bus values; specific values are checked elsewhere. */
+@@ -1475,0 +1485,10 @@ static void test_seats(uid_t uid, dev_t
++                _cleanup_(sd_bus_message_unrefp) sd_bus_message *seat_reply = NULL;
++                const char *seat_id, *seat_path;
++                assert_se(bus_get_property(bus, &object, "Seat", NULL, &seat_reply, "(so)") >= 0);
++                assert_se(sd_bus_message_read(seat_reply, "(so)", &seat_id, &seat_path) > 0);
++                assert_se(streq(seat_id, "seat0"));
++                assert_se(streq(seat_path, "/org/freedesktop/login1/seat/seat0"));
++        }
++        for (size_t i = 0; i < 2; i++) {
++                BusLocator object = session_locator(sessions + i);
++                assert_se(bus_call_method(bus, &object, "SetIdleHint", NULL, NULL, "b", true) >= 0);
+@@ -1476,0 +1496,8 @@ static void test_seats(uid_t uid, dev_t
++        check_bool(bus, &seat, "IdleHint", true);
++        assert_se(get_u64(bus, &seat, "IdleSinceHint") > 0);
++        assert_se(get_u64(bus, &seat, "IdleSinceHintMonotonic") > 0);
++        for (size_t i = 0; i < 2; i++) {
++                BusLocator object = session_locator(sessions + i);
++                assert_se(bus_call_method(bus, &object, "SetIdleHint", NULL, NULL, "b", false) >= 0);
++        }
++        check_bool(bus, &seat, "IdleHint", false);
+@@ -1530,2 +1557,2 @@ static void test_seats(uid_t uid, dev_t
+-        /* Terminate through the Seat object, verifying both sessions and leaders disappear. */
+-        assert_se(bus_call_method(bus, &seat, "Terminate", NULL, NULL, NULL) >= 0);
++        /* Terminate through loginctl, verifying both sessions and leaders disappear. */
++        run_loginctl("terminate-seat", "seat0", NULL);
+@@ -1538,0 +1566,11 @@ static void test_seats(uid_t uid, dev_t
++        /* Exercise the Seat.Terminate D-Bus method with a live session too. */
++        sd_bus_slot_unref(slots[0]);
++        spawn_leader(sessions, pw);
++        assert_se(create_test_session_full(bus, sessions, uid, false, 3, NULL) >= 0);
++        assert_se(bus_call_method(bus, &seat, "Terminate", NULL, NULL, NULL) >= 0);
++        sessions[0].fifo = safe_close(sessions[0].fifo);
++        wait_session_removed(bus, sessions);
++        assert_se(waitpid(sessions[0].leader, NULL, 0) == sessions[0].leader);
++        sessions[0].leader = 0;
++        free(sessions[0].id);
++        free(sessions[0].path);
+@@ -1541,1 +1578,0 @@ static void test_seats(uid_t uid, dev_t
+-        run_loginctl("terminate-seat", "seat0", NULL);
+@@ -1548,0 +1586,1 @@ static void test_sessions(uid_t uid) {
++        _cleanup_(sd_bus_slot_unrefp) sd_bus_slot *released_slot = NULL;
+@@ -1555,0 +1594,1 @@ static void test_sessions(uid_t uid) {
++        usec_t released_at;
+@@ -1622,0 +1662,2 @@ static void test_sessions(uid_t uid) {
++        assert_se(bus_match_signal(bus, &released_slot, bus_login_mgr, "SessionRemoved", session_signal, sessions + 2) >= 0);
++        released_at = now(CLOCK_MONOTONIC);
+@@ -1624,1 +1665,2 @@ static void test_sessions(uid_t uid) {
+-        assert_se(bus_call_method(bus, bus_login_mgr, "TerminateSession", NULL, NULL, "s", sessions[2].id) >= 0);
++        wait_session_removed(bus, sessions + 2);
++        assert_se(now(CLOCK_MONOTONIC) - released_at >= 18 * USEC_PER_SEC);
+Index: systemd/test/units/testsuite-35-coverage.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35-coverage.sh
++++ systemd/test/units/testsuite-35-coverage.sh
+@@ -71,0 +72,18 @@ testcase_extended_remove_ipc() {
++testcase_extended_flush_devices() {
++    local rule=/etc/udev/rules.d/72-seat-test-35-flush.rules
++
++    logind_test_setup
++    test ! -e "$rule"
++    trap 'rm -f "$rule"' RETURN
++
++    mkdir -p /etc/udev/rules.d
++    printf '%s\n' 'TAG=="seat", ENV{ID_FOR_SEAT}=="test_35", ENV{ID_SEAT}="seat-test-35"' >"$rule"
++    loginctl flush-devices
++    test ! -e "$rule"
++
++    printf '%s\n' 'TAG=="seat", ENV{ID_FOR_SEAT}=="test_35", ENV{ID_SEAT}="seat-test-35"' >"$rule"
++    busctl call org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager FlushDevices b true
++    test ! -e "$rule"
++}
++
+@@ -96,1 +114,1 @@ UserStopDelaySec=3s
+-HoldoffTimeoutSec=0
++HoldoffTimeoutSec=5s
+@@ -135,1 +153,1 @@ UserStopDelayUSec|t 3000000
+-HoldoffTimeoutUSec|t 0
++HoldoffTimeoutUSec|t 5000000
+@@ -143,0 +162,3 @@ StopIdleSessionUSec|t 11000000
++    # These are internal configuration settings, not public D-Bus properties.
++    # Their behavior under a matching inhibitor requires injecting key events.
++
+@@ -173,0 +195,1 @@ EOF
++UserTasksMax=512
+@@ -240,0 +263,2 @@ EOF
++    assert_in '"test-entry.conf"' "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager BootLoaderEntries)"
+@@ -503,1 +527,1 @@ testcase_extended_seat_switch() {
+-    local device_pid= input_path input_syspath event_path event_syspath device led_path led_name
++    local device_pid= input_path input_syspath event_path event_syspath device led_path led_name id_for_seat= rule= inhibitor_pid=
+@@ -516,1 +540,1 @@ testcase_extended_seat_switch() {
+-    trap 'teardown_extended_session_device "$device_pid"' RETURN
++    trap '[[ -z "$inhibitor_pid" ]] || { kill "$inhibitor_pid" 2>/dev/null; wait "$inhibitor_pid" 2>/dev/null; }; teardown_extended_session_device "$device_pid"; [[ -z "$rule" ]] || rm -f "$rule"' RETURN
+@@ -538,0 +563,1 @@ EOF
++#     Event code 5 (SW_DOCK)
+@@ -566,1 +591,1 @@ B: 04 00 00 00 00 00 00 00 00
+-B: 05 01 00 00 00 00 00 00 00
++B: 05 21 00 00 00 00 00 00 00
+@@ -618,0 +644,3 @@ EOF
++        id_for_seat=$(udevadm info -q property -p /sys/class/drm/card0 | sed -n 's/^ID_FOR_SEAT=//p')
++        rule="/etc/udev/rules.d/72-seat-${id_for_seat}.rules"
++        test ! -e "$rule"
+@@ -619,0 +648,1 @@ EOF
++        grep -Fq "ENV{ID_SEAT}=\"seat0\"" "$rule"
+@@ -620,0 +650,1 @@ EOF
++        grep -Fq "ENV{ID_SEAT}=\"seat0\"" "$rule"
+@@ -634,0 +665,7 @@ EOF
++    systemd-inhibit --what=handle-power-key:handle-suspend-key:handle-hibernate-key:handle-reboot-key:handle-lid-switch \
++        --mode=block --who=TEST-35 --why='verify logind key inhibitor handling' sleep 180 &
++    inhibitor_pid=$!
++    timeout 20 bash -c 'until loginctl list-inhibitors --no-legend | grep -q handle-power-key; do sleep .1; done'
++    # The integration helper sends short and long key presses for all five
++    # controls and asserts the configured ignore/lock behavior while their
++    # corresponding inhibitor locks are held.
+@@ -636,0 +674,18 @@ EOF
++
++    evemu-event "$device" --sync --type 5 --code 5 --value 1
++    for _ in {1..100}; do
++        [[ $(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++            org.freedesktop.login1.Manager Docked) == 'b true' ]] && break
++        sleep .1
++    done
++    assert_eq "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager Docked)" 'b true'
++    evemu-event "$device" --sync --type 5 --code 5 --value 0
++    for _ in {1..100}; do
++        [[ $(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++            org.freedesktop.login1.Manager Docked) == 'b false' ]] && break
++        sleep .1
++    done
++    assert_eq "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager Docked)" 'b false'
++
+@@ -637,0 +693,3 @@ EOF
++    if [[ -n "$rule" ]]; then
++        test ! -e "$rule"
++    fi
+Index: systemd/test/units/testsuite-35.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35.sh
++++ systemd/test/units/testsuite-35.sh
+@@ -386,0 +387,6 @@ testcase_sanity_check() {
++    session=$(loginctl --no-legend | awk '$3 == "logind-test-user" { print $1; exit }')
++    test -n "$session"
++    loginctl list-sessions --no-legend | awk -v id="$session" '$1 == id { found = 1 } END { exit !found }'
++    loginctl session-status "$session" | grep -Fq "Unit: session-${session}.scope"
++    test "$(loginctl show-session "$session" -p Id --value)" = "$session"
++
+@@ -394,1 +399,0 @@ testcase_sanity_check() {
+-    session=$(loginctl --no-legend | awk '$3 == "logind-test-user" { print $1; exit; }')

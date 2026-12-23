@@ -1,0 +1,105 @@
+Distinguish explicit empty KillExcludeUsers from default
+Index: systemd/src/login/logind-core.c
+===================================================================
+--- systemd.orig/src/login/logind-core.c
++++ systemd/src/login/logind-core.c
+@@ -450,6 +450,36 @@ bool manager_shall_kill(Manager *m, cons
+         return m->kill_user_processes;
+ }
+ 
++int config_parse_kill_exclude_users(
++                const char *unit,
++                const char *filename,
++                unsigned line,
++                const char *section,
++                unsigned section_line,
++                const char *lvalue,
++                int ltype,
++                const char *rvalue,
++                void *data,
++                void *userdata) {
++
++        char ***sv = ASSERT_PTR(data);
++
++        assert(filename);
++        assert(lvalue);
++        assert(rvalue);
++
++        if (isempty(rvalue)) {
++                *sv = strv_free(*sv);
++                *sv = new0(char*, 1);
++                if (!*sv)
++                        return log_oom();
++                return 0;
++        }
++
++        return config_parse_strv(unit, filename, line, section, section_line,
++                                 lvalue, ltype, rvalue, data, userdata);
++}
++
+ int config_parse_n_autovts(
+                 const char *unit,
+                 const char *filename,
+Index: systemd/src/login/logind-dbus.c
+===================================================================
+--- systemd.orig/src/login/logind-dbus.c
++++ systemd/src/login/logind-dbus.c
+@@ -3366,6 +3366,24 @@ static int property_get_boot_loader_entr
+         return sd_bus_message_close_container(reply);
+ }
+ 
++static int property_get_kill_exclude_users(
++                sd_bus *bus,
++                const char *path,
++                const char *interface,
++                const char *property,
++                sd_bus_message *reply,
++                void *userdata,
++                sd_bus_error *error) {
++
++        static char *default_users[] = { (char*) "root", NULL };
++        Manager *m = ASSERT_PTR(userdata);
++
++        assert(bus);
++        assert(reply);
++
++        return sd_bus_message_append_strv(reply, m->kill_exclude_users ?: default_users);
++}
++
+ static int method_set_wall_message(
+                 sd_bus_message *message,
+                 void *userdata,
+@@ -3547,7 +3565,7 @@ static const sd_bus_vtable manager_vtabl
+ 
+         SD_BUS_PROPERTY("NAutoVTs", "u", NULL, offsetof(Manager, n_autovts), SD_BUS_VTABLE_PROPERTY_CONST),
+         SD_BUS_PROPERTY("KillOnlyUsers", "as", NULL, offsetof(Manager, kill_only_users), SD_BUS_VTABLE_PROPERTY_CONST),
+-        SD_BUS_PROPERTY("KillExcludeUsers", "as", NULL, offsetof(Manager, kill_exclude_users), SD_BUS_VTABLE_PROPERTY_CONST),
++        SD_BUS_PROPERTY("KillExcludeUsers", "as", property_get_kill_exclude_users, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+         SD_BUS_PROPERTY("KillUserProcesses", "b", bus_property_get_bool, offsetof(Manager, kill_user_processes), SD_BUS_VTABLE_PROPERTY_CONST),
+         SD_BUS_PROPERTY("RebootParameter", "s", property_get_reboot_parameter, 0, 0),
+         SD_BUS_PROPERTY("RebootToFirmwareSetup", "b", property_get_reboot_to_firmware_setup, 0, 0),
+Index: systemd/src/login/logind-gperf.gperf
+===================================================================
+--- systemd.orig/src/login/logind-gperf.gperf
++++ systemd/src/login/logind-gperf.gperf
+@@ -22,7 +22,7 @@ Login.NAutoVTs,                     conf
+ Login.ReserveVT,                    config_parse_unsigned,              0, offsetof(Manager, reserve_vt)
+ Login.KillUserProcesses,            config_parse_bool,                  0, offsetof(Manager, kill_user_processes)
+ Login.KillOnlyUsers,                config_parse_strv,                  0, offsetof(Manager, kill_only_users)
+-Login.KillExcludeUsers,             config_parse_strv,                  0, offsetof(Manager, kill_exclude_users)
++Login.KillExcludeUsers,             config_parse_kill_exclude_users,     0, offsetof(Manager, kill_exclude_users)
+ Login.InhibitDelayMaxSec,           config_parse_sec,                   0, offsetof(Manager, inhibit_delay_max)
+ Login.UserStopDelaySec,             config_parse_sec,                   0, offsetof(Manager, user_stop_delay)
+ Login.HandlePowerKey,               config_parse_handle_action,         0, offsetof(Manager, handle_power_key)
+Index: systemd/src/login/logind.h
+===================================================================
+--- systemd.orig/src/login/logind.h
++++ systemd/src/login/logind.h
+@@ -180,6 +180,7 @@ const struct ConfigPerfItem* logind_gper
+ int manager_set_lid_switch_ignore(Manager *m, usec_t until);
+ 
+ CONFIG_PARSER_PROTOTYPE(config_parse_n_autovts);
++CONFIG_PARSER_PROTOTYPE(config_parse_kill_exclude_users);
+ CONFIG_PARSER_PROTOTYPE(config_parse_tmpfs_size);
+ 
+ int manager_setup_wall_message_timer(Manager *m);

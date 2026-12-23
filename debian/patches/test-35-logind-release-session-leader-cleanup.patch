@@ -1,0 +1,29 @@
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -1761,8 +1761,23 @@ static void test_sessions(uid_t uid) {
+         released_at = now(CLOCK_MONOTONIC);
+         /* functional-coverage: F059 full */
+         assert_se(bus_call_method(bus, bus_login_mgr, "ReleaseSession", NULL, NULL, "s", sessions[2].id) >= 0);
+-        wait_session_removed(bus, sessions + 2);
++        /* Wait for logind's release delay without blocking in waitpid() on the test leader. */
++        for (;;) {
++                _cleanup_(sd_bus_error_free) sd_bus_error release_error = SD_BUS_ERROR_NULL;
++                int q = bus_call_method(bus, bus_login_mgr, "GetSession", &release_error, NULL,
++                                        "s", sessions[2].id);
++
++                if (q < 0) {
++                        assert_se(sd_bus_error_has_name(&release_error, BUS_ERROR_NO_SUCH_SESSION));
++                        break;
++                }
++                assert_se(now(CLOCK_MONOTONIC) - released_at < TEST_TIMEOUT);
++                usleep(100 * USEC_PER_MSEC);
++        }
+         assert_se(now(CLOCK_MONOTONIC) - released_at >= 18 * USEC_PER_SEC);
++        /* ReleaseSession does not terminate the paused leader created by this test. */
++        assert_se(kill(sessions[2].leader, SIGTERM) >= 0 || errno == ESRCH);
++        /* GetSession above already confirmed removal; do not wait for the signal a second time. */
+         sessions[2].fifo = safe_close(sessions[2].fifo);
+         assert_se(waitpid(sessions[2].leader, NULL, 0) == sessions[2].leader);
+         sessions[2].leader = 0;

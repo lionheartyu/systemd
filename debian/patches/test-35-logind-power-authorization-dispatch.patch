@@ -1,0 +1,13 @@
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -1830,6 +1830,8 @@ int main(int argc, char *argv[]) {
+                 test_schedule();
+         else if (streq(argv[1], "runtime"))
+                 test_runtime(uid);
++        else if (streq(argv[1], "power-authorization"))
++                test_power_authorization(uid);
+         else if (STR_IN_SET(argv[1], "power", "power-timeout")) {
+                 assert_se(argc == 5);
+                 test_power(uid, argv[3], argv[4], streq(argv[1], "power-timeout"));

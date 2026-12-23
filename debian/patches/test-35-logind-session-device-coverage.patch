@@ -1,0 +1,406 @@
+Description: Cover logind seat devices, brightness, and hardware buttons
+
+Exercise TakeDevice, PauseDeviceComplete, ReleaseDevice, resume signals, and
+the asynchronous LED brightness writer with a synthetic input device in TEST-35.
+Inject button events to check short and long press handling. The seat status
+assertion checks the D-Bus-selected active session without depending on
+loginctl's table formatting.
+
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -4,6 +4,7 @@
+ 
+ #include <fcntl.h>
+ #include <grp.h>
++#include <linux/input.h>
+ #include <linux/vt.h>
+ #include <pwd.h>
+ #include <signal.h>
+@@ -12,6 +13,7 @@
+ #include <sys/prctl.h>
+ #include <sys/ioctl.h>
+ #include <sys/shm.h>
++#include <sys/sysmacros.h>
+ #include <sys/stat.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+@@ -43,6 +45,8 @@ typedef struct TestSession {
+         unsigned unlocks;
+ } TestSession;
+ 
++static void wait_active(sd_bus *bus, const TestSession *active, const TestSession *inactive);
++
+ static BusLocator session_locator(const TestSession *s) {
+         return (BusLocator) {
+                 .destination = bus_login_mgr->destination,
+@@ -94,6 +98,8 @@ static bool capability_yes(sd_bus *bus,
+ 
+ static void check_contains(const char *output, const char *expected) {
+         assert_se(output);
++        if (!strstr(output, expected))
++                log_error("Expected output to contain <%s>, got:\n%s", expected, output);
+         assert_se(strstr(output, expected));
+ }
+ 
+@@ -343,6 +349,25 @@ static void run_loginctl(const char *arg
+         assert_se(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+ }
+ 
++static void send_evemu_key(const char *device, unsigned code, int value) {
++        char code_string[DECIMAL_STR_MAX(unsigned)], value_string[DECIMAL_STR_MAX(int)];
++        pid_t child;
++        int status;
++
++        xsprintf(code_string, "%u", code);
++        xsprintf(value_string, "%d", value);
++        child = fork();
++        assert_se(child >= 0);
++        if (child == 0) {
++                execlp("evemu-event", "evemu-event", device, "--sync", "--type", "1",
++                       "--code", code_string, "--value", value_string, (char*) NULL);
++                _exit(EXIT_FAILURE);
++        }
++
++        assert_se(waitpid(child, &status, 0) == child);
++        assert_se(WIFEXITED(status) && WEXITSTATUS(status) == 0);
++}
++
+ static char* capture_loginctl(const char *arg1, const char *arg2, const char *arg3) {
+         _cleanup_free_ char *output = NULL;
+         int fds[2], status;
+@@ -1171,13 +1215,136 @@ static void check_controller(sd_bus *bus
+         }
+ }
+ 
+-static void test_seats(uid_t uid) {
++typedef struct DeviceSignals {
++        dev_t device;
++        unsigned forced;
++        unsigned resumed;
++        unsigned released;
++        int resumed_fd;
++} DeviceSignals;
++
++static int device_signal(sd_bus_message *message, void *userdata, sd_bus_error *error) {
++        DeviceSignals *state = ASSERT_PTR(userdata);
++        const char *member = sd_bus_message_get_member(message);
++        uint32_t major_number, minor_number;
++
++        if (streq(member, "PauseDevice")) {
++                const char *type;
++
++                assert_se(sd_bus_message_read(message, "uus", &major_number, &minor_number, &type) > 0);
++                log_info("Received PauseDevice for %u:%u (%s), expecting %u:%u",
++                         major_number, minor_number, type, major(state->device), minor(state->device));
++                if (makedev(major_number, minor_number) != state->device)
++                        return 0;
++
++                if (streq(type, "force"))
++                        state->forced++;
++                else if (streq(type, "gone"))
++                        state->released++;
++                else
++                        assert_not_reached();
++                return 0;
++        }
++
++        assert_se(streq(member, "ResumeDevice"));
++        int fd;
++        assert_se(sd_bus_message_read(message, "uuh", &major_number, &minor_number, &fd) > 0);
++        log_info("Received ResumeDevice for %u:%u, expecting %u:%u",
++                 major_number, minor_number, major(state->device), minor(state->device));
++        if (makedev(major_number, minor_number) != state->device)
++                return 0;
++
++        state->resumed_fd = safe_close(state->resumed_fd);
++        state->resumed_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
++        assert_se(state->resumed_fd >= 0);
++        state->resumed++;
++        return 0;
++}
++
++static void check_session_brightness(sd_bus *bus, const TestSession *session, const char *name) {
++        _cleanup_free_ char *path = NULL, *value = NULL;
++        BusLocator object = session_locator(session);
++
++        assert_se(asprintf(&path, "/sys/class/leds/%s/brightness", name) >= 0);
++        assert_se(bus_call_method(bus, &object, "SetBrightness", NULL, NULL, "ssu", "leds", name, 1U) >= 0);
++        assert_se(read_one_line_file(path, &value) >= 0);
++        assert_se(streq(value, "1"));
++
++        value = mfree(value);
++        assert_se(bus_call_method(bus, &object, "SetBrightness", NULL, NULL, "ssu", "leds", name, 0U) >= 0);
++        assert_se(read_one_line_file(path, &value) >= 0);
++        assert_se(streq(value, "0"));
++}
++
++static void check_session_device(sd_bus *bus, TestSession *active, TestSession *inactive, dev_t device, const char *led_name) {
++        _cleanup_(sd_bus_slot_unrefp) sd_bus_slot *pause = NULL, *resume = NULL;
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        _cleanup_close_ int fd = -EBADF;
++        struct stat st;
++        DeviceSignals signals = { .device = device, .resumed_fd = -EBADF };
++        BusLocator object = session_locator(active);
++        uint32_t device_major = major(device), device_minor = minor(device);
++        int inactive_fd, received_fd;
++
++        assert_se(bus_call_method(bus, &object, "TakeControl", NULL, NULL, "b", false) >= 0);
++        assert_se(bus_match_signal(bus, &pause, &object, "PauseDevice", device_signal, &signals) >= 0);
++        assert_se(bus_match_signal(bus, &resume, &object, "ResumeDevice", device_signal, &signals) >= 0);
++        if (!streq(led_name, "-"))
++                check_session_brightness(bus, active, led_name);
++
++        assert_se(bus_call_method(bus, &object, "TakeDevice", NULL, &reply, "uu", device_major, device_minor) >= 0);
++        assert_se(sd_bus_message_read(reply, "hb", &received_fd, &inactive_fd) > 0);
++        fd = fcntl(received_fd, F_DUPFD_CLOEXEC, 3);
++        assert_se(fd >= 0);
++        reply = sd_bus_message_unref(reply);
++        assert_se(!inactive_fd);
++        assert_se(fstat(fd, &st) == 0 && S_ISCHR(st.st_mode));
++        assert_se(st.st_rdev == device);
++        expect_error(bus, &object, "TakeDevice", BUS_ERROR_DEVICE_IS_TAKEN, "uu", device_major, device_minor);
++
++        assert_se(bus_call_method(bus, bus_login_mgr, "ActivateSession", NULL, NULL, "s", inactive->id) >= 0);
++        wait_active(bus, inactive, active);
++        wait_count(bus, &signals.forced, 1);
++
++        assert_se(bus_call_method(bus, bus_login_mgr, "ActivateSession", NULL, NULL, "s", active->id) >= 0);
++        wait_active(bus, active, inactive);
++        wait_count(bus, &signals.resumed, 1);
++        assert_se(fstat(signals.resumed_fd, &st) == 0 && st.st_rdev == device);
++
++        assert_se(bus_call_method(bus, &object, "ReleaseDevice", NULL, NULL, "uu", device_major, device_minor) >= 0);
++        wait_count(bus, &signals.released, 1);
++        expect_error(bus, &object, "ReleaseDevice", BUS_ERROR_DEVICE_NOT_TAKEN, "uu", device_major, device_minor);
++        assert_se(bus_call_method(bus, &object, "ReleaseControl", NULL, NULL, NULL) >= 0);
++        signals.resumed_fd = safe_close(signals.resumed_fd);
++}
++
++static void check_button_events(sd_bus *bus, TestSession *session, const char *device) {
++        const unsigned codes[] = { KEY_POWER, KEY_RESTART, KEY_SLEEP, KEY_SUSPEND };
++
++        for (size_t i = 0; i < ELEMENTSOF(codes); i++) {
++                unsigned baseline = session->locks;
++
++                send_evemu_key(device, codes[i], 1);
++                send_evemu_key(device, codes[i], 0);
++                usleep(200 * USEC_PER_MSEC);
++                while (sd_bus_process(bus, NULL) > 0)
++                        ;
++                assert_se(session->locks == baseline);
++
++                send_evemu_key(device, codes[i], 1);
++                usleep(6 * USEC_PER_SEC);
++                wait_count(bus, &session->locks, baseline + 1);
++                send_evemu_key(device, codes[i], 0);
++        }
++}
++
++static void test_seats(uid_t uid, dev_t device, const char *led_name, const char *device_path) {
+         _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
+         _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
+         _cleanup_close_ int console = open("/dev/tty0", O_RDWR|O_CLOEXEC|O_NOCTTY);
+         const BusLocator seat = { bus_login_mgr->destination, "/org/freedesktop/login1/seat/seat0", "org.freedesktop.login1.Seat" };
+         TestSession sessions[2] = { { .fifo = -EBADF }, { .fifo = -EBADF } };
+-        sd_bus_slot *slots[2] = {};
++        sd_bus_slot *slots[3] = {};
+         struct vt_stat original;
+         const struct passwd *pw;
+         const char *id, *path;
+@@ -1193,6 +1360,8 @@ static void test_seats(uid_t uid) {
+                 assert_se(create_test_session_full(bus, sessions + i, uid, i > 0, 3 + i, NULL) >= 0);
+                 assert_se(bus_match_signal(bus, slots + i, bus_login_mgr, "SessionRemoved", session_signal, sessions + i) >= 0);
+                 BusLocator object = session_locator(sessions + i);
++                if (i == 0)
++                        assert_se(bus_match_signal(bus, slots + 2, &object, "Lock", session_signal, sessions) >= 0);
+                 uint32_t vt;
+                 check_bool(bus, &object, "Remote", false);
+                 check_string(bus, &object, "TTY", i == 0 ? "tty3" : "tty4");
+@@ -1238,9 +1407,11 @@ static void test_seats(uid_t uid) {
+         assert_se(bus_call_method(bus, bus_login_mgr, "ActivateSession", NULL, NULL, "s", sessions[0].id) >= 0);
+         wait_active(bus, sessions, sessions + 1);
+         cli = capture_loginctl("seat-status", "seat0", NULL);
+-        check_contains(cli, sessions[0].id);
+-        check_contains(cli, "tty3");
+-        free(cli);
++        check_contains(cli, sessions[0].id);
++        check_contains(cli, "tty3");
++        free(cli);
++        check_session_device(bus, sessions, sessions + 1, device, led_name);
++        check_button_events(bus, sessions, device_path);
+         assert_se(bus_call_method(bus, bus_login_mgr, "ActivateSessionOnSeat", NULL, NULL, "ss", sessions[1].id, "seat0") >= 0);
+         wait_active(bus, sessions + 1, sessions);
+         BusLocator object = session_locator(sessions);
+@@ -1253,6 +1422,7 @@ static void test_seats(uid_t uid) {
+                 free(sessions[i].id);
+                 free(sessions[i].path);
+         }
++        sd_bus_slot_unref(slots[2]);
+         assert_se(ioctl(console, VT_ACTIVATE, original.v_active) >= 0);
+ }
+ 
+@@ -1352,8 +1522,13 @@ int main(int argc, char *argv[]) {
+         assert_se(uid != 0);
+         if (streq(argv[1], "sessions"))
+                 test_sessions(uid);
+-        else if (streq(argv[1], "seats"))
+-                test_seats(uid);
++        else if (streq(argv[1], "seats")) {
++                struct stat st;
++
++                assert_se(argc == 5);
++                assert_se(stat(argv[3], &st) == 0 && S_ISCHR(st.st_mode));
++                test_seats(uid, st.st_rdev, argv[4], argv[3]);
++        }
+         else if (streq(argv[1], "inhibitors"))
+                 test_inhibitors();
+         else if (streq(argv[1], "schedule"))
+Index: systemd/test/units/testsuite-35-coverage.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35-coverage.sh
++++ systemd/test/units/testsuite-35-coverage.sh
+@@ -294,7 +320,22 @@ EOF
+     rm /run/test-35-actions/poweroff
+ }
+ 
++teardown_extended_session_device() (
++    set +e
++    local pid=${1:-}
++
++    if [[ -n "$pid" ]]; then
++        kill "$pid" 2>/dev/null
++        wait "$pid" 2>/dev/null
++    fi
++    rm -f /run/udev/rules.d/70-logindtest-session-device.rules /run/session-device.evemu /run/session-device.evemu.log
++    udevadm control --reload
++    udevadm settle
++)
++
+ testcase_extended_seat_switch() {
++    local device_pid= input_path input_syspath event_path event_syspath device led_path led_name
++
+     logind_test_setup
+     if [[ ! -c /dev/tty0 || ! -c /dev/tty3 || ! -c /dev/tty4 ]]; then
+         echo 'SKIP: two-VT switching requires tty0, tty3 and tty4'
+@@ -305,5 +346,118 @@ testcase_extended_seat_switch() {
+         echo 'SKIP: seat0 already has sessions'
+         return
+     fi
+-    timeout 180 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration seats "$(id -u logind-bus-test)"
++
++    trap 'teardown_extended_session_device "$device_pid"' RETURN
++    mkdir -p /run/udev/rules.d
++    cat >/run/udev/rules.d/70-logindtest-session-device.rules <<'EOF'
++SUBSYSTEM=="input", KERNEL=="input*", ATTRS{name}=="Fake Logind Session Device", TAG+="seat"
++SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Fake Logind Session Device", TAG+="power-switch"
++EOF
++    udevadm control --reload
++
++    cat >/run/session-device.evemu <<'EOF'
++# EVEMU 1.2
++# Input device name: "Fake Logind Session Device"
++# Input device ID: bus 0x19 vendor 0000 product 0x05 version 0000
++# Supported events:
++#   Event type 0 (EV_SYN)
++#     Event code 0 (SYN_REPORT)
++#     Event code 5 (FF_STATUS_MAX)
++#   Event type 1 (EV_KEY)
++#     Event code 116 (KEY_POWER)
++#     Event code 142 (KEY_SLEEP)
++#     Event code 205 (KEY_SUSPEND)
++#     Event code 408 (KEY_RESTART)
++#   Event type 5 (EV_SW)
++#     Event code 0 (SW_LID)
++#   Event type 17 (EV_LED)
++#     Event code 1 (LED_CAPSL)
++# Properties:
++N: Fake Logind Session Device
++I: 0019 0000 0005 0000
++P: 00 00 00 00 00 00 00 00
++B: 00 21 00 00 00 00 00 00 00
++B: 01 00 00 00 00 00 00 00 00
++B: 01 00 00 00 00 00 00 10 00
++B: 01 00 40 00 00 00 00 00 00
++B: 01 00 20 00 00 00 00 00 00
++B: 01 00 00 00 00 00 00 00 00
++B: 01 00 00 00 00 00 00 00 00
++B: 01 00 00 00 01 00 00 00 00
++B: 01 00 00 00 00 00 00 00 00
++B: 01 00 00 00 00 00 00 00 00
++B: 01 00 00 00 00 00 00 00 00
++B: 01 00 00 00 00 00 00 00 00
++B: 01 00 00 00 00 00 00 00 00
++B: 01 00 00 00 00 00 00 00 00
++B: 01 00 00 00 00 00 00 00 00
++B: 01 00 00 00 00 00 00 00 00
++B: 01 00 00 00 00 00 00 00 00
++B: 01 00 00 00 00 00 00 00 00
++B: 02 00 00 00 00 00 00 00 00
++B: 03 00 00 00 00 00 00 00 00
++B: 04 00 00 00 00 00 00 00 00
++B: 05 01 00 00 00 00 00 00 00
++B: 11 02 00 00 00 00 00 00 00
++B: 12 00 00 00 00 00 00 00 00
++B: 15 00 00 00 00 00 00 00 00
++B: 15 00 00 00 00 00 00 00 00
++EOF
++    evemu-device /run/session-device.evemu >/run/session-device.evemu.log 2>&1 &
++    device_pid=$!
++
++    for _ in {1..100}; do
++        input_path=
++        for event_path in /sys/class/input/input*/name; do
++            [[ -r "$event_path" ]] || continue
++            if [[ $(<"$event_path") == 'Fake Logind Session Device' ]]; then
++                input_path=${event_path%/name}
++                break
++            fi
++        done
++        if [[ -n "$input_path" ]]; then
++            input_syspath=$(readlink -f "$input_path")
++            for event_path in "$input_path"/event*; do
++                [[ -e "$event_path" ]] || continue
++                device=/dev/input/${event_path##*/}
++                break
++            done
++        fi
++        for led_path in /sys/class/leds/*::capslock; do
++            [[ -e "$led_path/brightness" ]] || continue
++            [[ -n "${input_syspath:-}" ]] || continue
++            event_syspath=$(readlink -f "$led_path")
++            [[ "$event_syspath" == "$input_syspath/"* ]] || continue
++            led_name=${led_path##*/}
++            break
++        done
++        if [[ -n "${device:-}" && -n "${led_name:-}" ]]; then
++            break
++        fi
++        sleep .1
++    done
++    if [[ -z "${device:-}" || ! -c "$device" ]]; then
++        cat /run/session-device.evemu.log >&2
++        echo 'Could not create the fake logind session device.' >&2
++        return 1
++    fi
++    if [[ -z "${led_name:-}" ]]; then
++        echo 'SKIP: the fake session device has no Caps Lock LED'
++        led_name=-
++    fi
++    udevadm info --wait-for-initialization=10s "$device"
++    udevadm settle
++    cat >>/run/systemd/logind.conf.d/99-integration-coverage.conf <<'EOF'
++HandlePowerKey=ignore
++HandlePowerKeyLongPress=lock
++HandleRebootKey=ignore
++HandleRebootKeyLongPress=lock
++HandleSuspendKey=ignore
++HandleSuspendKeyLongPress=lock
++HandleHibernateKey=ignore
++HandleHibernateKeyLongPress=lock
++EOF
++    logind_test_restart
++    timeout 180 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration seats \
++        "$(id -u logind-bus-test)" "$device" "$led_name"
+ }

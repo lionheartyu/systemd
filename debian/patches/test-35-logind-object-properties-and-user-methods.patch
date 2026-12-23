@@ -1,0 +1,284 @@
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -77,6 +77,29 @@ static void check_bool(sd_bus *bus, cons
+         assert_se(!!value == expected);
+ }
+ 
++static void check_all_properties(sd_bus *bus, const BusLocator *object, unsigned minimum) {
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        const char *name;
++        unsigned count = 0;
++        int r;
++
++        assert_se(sd_bus_call_method(bus, object->destination, object->path,
++                                     "org.freedesktop.DBus.Properties", "GetAll",
++                                     NULL, &reply, "s", object->interface) >= 0);
++        assert_se(sd_bus_message_enter_container(reply, 'a', "{sv}") > 0);
++        while ((r = sd_bus_message_enter_container(reply, 'e', "sv")) > 0) {
++                assert_se(sd_bus_message_read(reply, "s", &name) > 0);
++                assert_se(!isempty(name));
++                assert_se(sd_bus_message_skip(reply, "v") > 0);
++                assert_se(sd_bus_message_exit_container(reply) >= 0);
++                count++;
++        }
++        assert_se(r == 0);
++        assert_se(sd_bus_message_exit_container(reply) >= 0);
++        assert_se(count >= minimum);
++        log_info("%s GetAll returned %u well-formed properties", object->interface, count);
++}
++
+ static void check_capability(sd_bus *bus, const char *method) {
+         _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
+         const char *value;
+@@ -134,6 +157,42 @@ static int session_signal(sd_bus_message
+         return 0;
+ }
+ 
++typedef struct ManagerSignals {
++        TestSession *sessions;
++        uid_t uid;
++        unsigned session_new;
++        unsigned user_new;
++        unsigned user_removed;
++} ManagerSignals;
++
++static int manager_signal(sd_bus_message *message, void *userdata, sd_bus_error *error) {
++        ManagerSignals *state = ASSERT_PTR(userdata);
++        const char *member = sd_bus_message_get_member(message), *id, *path;
++        uint32_t uid;
++
++        if (streq(member, "SessionNew")) {
++                assert_se(sd_bus_message_read(message, "so", &id, &path) > 0);
++                for (size_t i = 0; i < 2; i++)
++                        if (streq_ptr(id, state->sessions[i].id)) {
++                                assert_se(streq(path, state->sessions[i].path));
++                                state->session_new++;
++                                break;
++                        }
++        } else {
++                assert_se(sd_bus_message_read(message, "uo", &uid, &path) > 0);
++                if (uid != state->uid)
++                        return 0;
++                _cleanup_free_ char *expected = NULL;
++                assert_se(asprintf(&expected, "/org/freedesktop/login1/user/_"UID_FMT, state->uid) >= 0);
++                assert_se(streq(path, expected));
++                if (streq(member, "UserNew"))
++                        state->user_new++;
++                else if (streq(member, "UserRemoved"))
++                        state->user_removed++;
++        }
++        return 0;
++}
++
+ static void check_lookup(sd_bus *bus, const char *method, const char *signature, uint32_t argument, const char *expected) {
+         _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
+         const char *path;
+@@ -287,6 +346,7 @@ static void check_session_properties(sd_
+         assert_se(asprintf(&filename, "/proc/"PID_FMT"/cgroup", s->leader) >= 0);
+         assert_se(read_full_file(filename, &cgroup, NULL) >= 0);
+         assert_se(strstr(cgroup, scope));
++        check_all_properties(bus, &object, 20);
+ }
+ 
+ static void check_user(sd_bus *bus, const struct passwd *pw, TestSession sessions[static 2]) {
+@@ -333,6 +393,51 @@ static void check_user(sd_bus *bus, cons
+         assert_se(sd_bus_message_read(reply, "(so)", &display_id, &display_path) > 0);
+         assert_se(streq(display_id, sessions[0].id));
+         assert_se(streq(display_path, sessions[0].path));
++        check_all_properties(bus, &object, 12);
++}
++
++static void check_manager_lists(sd_bus *bus, const struct passwd *pw, TestSession sessions[static 2]) {
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        const char *id, *name, *seat, *path;
++        uint32_t uid;
++        unsigned found;
++        int r;
++
++        assert_se(bus_call_method(bus, bus_login_mgr, "ListSessions", NULL, &reply, NULL) >= 0);
++        assert_se(sd_bus_message_enter_container(reply, 'a', "(susso)") > 0);
++        found = 0;
++        while ((r = sd_bus_message_read(reply, "(susso)", &id, &uid, &name, &seat, &path)) > 0)
++                for (size_t i = 0; i < 2; i++)
++                        if (streq(id, sessions[i].id)) {
++                                assert_se(uid == pw->pw_uid);
++                                assert_se(streq(name, pw->pw_name));
++                                assert_se(streq(seat, ""));
++                                assert_se(streq(path, sessions[i].path));
++                                found |= 1U << i;
++                        }
++        assert_se(r == 0 && found == 3);
++
++        reply = sd_bus_message_unref(reply);
++        assert_se(bus_call_method(bus, bus_login_mgr, "ListUsers", NULL, &reply, NULL) >= 0);
++        assert_se(sd_bus_message_enter_container(reply, 'a', "(uso)") > 0);
++        found = 0;
++        while ((r = sd_bus_message_read(reply, "(uso)", &uid, &name, &path)) > 0)
++                if (uid == pw->pw_uid) {
++                        assert_se(streq(name, pw->pw_name));
++                        found++;
++                }
++        assert_se(r == 0 && found == 1);
++
++        reply = sd_bus_message_unref(reply);
++        assert_se(bus_call_method(bus, bus_login_mgr, "ListSeats", NULL, &reply, NULL) >= 0);
++        assert_se(sd_bus_message_enter_container(reply, 'a', "(so)") > 0);
++        found = 0;
++        while ((r = sd_bus_message_read(reply, "(so)", &id, &path)) > 0)
++                if (streq(id, "seat0")) {
++                        assert_se(streq(path, "/org/freedesktop/login1/seat/seat0"));
++                        found++;
++                }
++        assert_se(r == 0 && found == 1);
+ }
+ 
+ static void run_loginctl(const char *arg1, const char *arg2, const char *arg3) {
+@@ -732,6 +837,7 @@ static void check_manager_properties(sd_
+         assert_se(bus_get_property_trivial(bus, bus_login_mgr, "RebootToBootLoaderMenu", NULL, 't', &bootloader_menu) >= 0);
+         assert_se(bus_get_property_string(bus, bus_login_mgr, "RebootToBootLoaderEntry", NULL, &bootloader_entry) >= 0);
+         (void) bootloader_menu;
++        check_all_properties(bus, bus_login_mgr, 40);
+ }
+ 
+ static void cancel_schedule(sd_bus *bus, bool expected) {
+@@ -1371,6 +1477,12 @@ static void test_seats(uid_t uid, dev_t
+         check_string(bus, &seat, "Id", "seat0");
+         check_bool(bus, &seat, "CanTTY", true);
+         check_bool(bus, &seat, "CanMultiSession", true);
++        {
++                int graphical;
++
++                assert_se(bus_get_property_trivial(bus, &seat, "CanGraphical", NULL, 'b', &graphical) >= 0);
++                assert_se(IN_SET(graphical, 0, 1));
++        }
+         check_lookup_name(bus, "GetSeat", "seat0", "/org/freedesktop/login1/seat/seat0");
+         assert_se(bus_get_property(bus, &seat, "Sessions", NULL, &reply, "a(so)") >= 0);
+         assert_se(sd_bus_message_enter_container(reply, 'a', "(so)") > 0);
+@@ -1381,6 +1493,7 @@ static void test_seats(uid_t uid, dev_t
+                                 found |= 1U << i;
+                         }
+         assert_se(found == 3);
++        check_all_properties(bus, &seat, 8);
+ 
+         char *cli = capture_loginctl("show-seat", "seat0", NULL);
+         check_contains(cli, "Id=seat0");
+@@ -1422,16 +1535,21 @@ static void test_seats(uid_t uid, dev_t
+                 free(sessions[i].id);
+                 free(sessions[i].path);
+         }
++        /* Both manager and CLI operations must accept an already empty seat. */
++        assert_se(bus_call_method(bus, bus_login_mgr, "TerminateSeat", NULL, NULL, "s", "seat0") >= 0);
++        run_loginctl("terminate-seat", "seat0", NULL);
+         sd_bus_slot_unref(slots[2]);
+         assert_se(ioctl(console, VT_ACTIVATE, original.v_active) >= 0);
+ }
+ 
+ static void test_sessions(uid_t uid) {
+         _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
++        _cleanup_(sd_bus_slot_unrefp) sd_bus_slot *session_new_slot = NULL, *user_new_slot = NULL, *user_removed_slot = NULL;
+         sd_bus_slot *slots[6] = {};
+         _cleanup_(sd_bus_error_free) sd_bus_error error = SD_BUS_ERROR_NULL;
+         _cleanup_(sd_bus_error_free) sd_bus_error kill_error = SD_BUS_ERROR_NULL;
+         TestSession sessions[3] = { { .fifo = -EBADF }, { .fifo = -EBADF }, { .fifo = -EBADF } };
++        ManagerSignals signals = { .sessions = sessions, .uid = uid };
+         const struct passwd *pw;
+         uint64_t baseline;
+         int r;
+@@ -1441,6 +1559,9 @@ static void test_sessions(uid_t uid) {
+         for (size_t i = 0; i < ELEMENTSOF(sessions); i++)
+                 spawn_leader(sessions + i, pw);
+         assert_se(sd_bus_open_system(&bus) >= 0);
++        assert_se(bus_match_signal(bus, &session_new_slot, bus_login_mgr, "SessionNew", manager_signal, &signals) >= 0);
++        assert_se(bus_match_signal(bus, &user_new_slot, bus_login_mgr, "UserNew", manager_signal, &signals) >= 0);
++        assert_se(bus_match_signal(bus, &user_removed_slot, bus_login_mgr, "UserRemoved", manager_signal, &signals) >= 0);
+         baseline = get_u64(bus, bus_login_mgr, "NCurrentSessions");
+ 
+         for (size_t i = 0; i < 2; i++) {
+@@ -1451,6 +1572,9 @@ static void test_sessions(uid_t uid) {
+                 assert_se(bus_match_signal(bus, &slots[i*3+2], &object, "Unlock", session_signal, sessions + i) >= 0);
+                 check_session_properties(bus, sessions + i, pw);
+         }
++        wait_count(bus, &signals.session_new, 2);
++        wait_count(bus, &signals.user_new, 1);
++        check_manager_lists(bus, pw, sessions);
+         assert_se(!streq(sessions[0].id, sessions[1].id));
+         assert_se(!streq(sessions[0].path, sessions[1].path));
+         assert_se(get_u64(bus, bus_login_mgr, "NCurrentSessions") == baseline + 2);
+@@ -1495,13 +1619,20 @@ static void test_sessions(uid_t uid) {
+         /* Once one slot is free, a new session can be created. */
+         sd_bus_error_free(&error);
+         assert_se(create_test_session(bus, sessions + 2, uid, false, &error) >= 0);
++        assert_se(bus_call_method(bus, bus_login_mgr, "ReleaseSession", NULL, NULL, "s", sessions[2].id) >= 0);
+         assert_se(bus_call_method(bus, bus_login_mgr, "TerminateSession", NULL, NULL, "s", sessions[2].id) >= 0);
+         sessions[2].fifo = safe_close(sessions[2].fifo);
+         assert_se(waitpid(sessions[2].leader, NULL, 0) == sessions[2].leader);
+         sessions[2].leader = 0;
+-        assert_se(bus_call_method(bus, bus_login_mgr, "TerminateUser", NULL, NULL, "u", (uint32_t) uid) >= 0);
++        _cleanup_free_ char *user_path = NULL;
++        assert_se(asprintf(&user_path, "/org/freedesktop/login1/user/_"UID_FMT, uid) >= 0);
++        BusLocator user = { bus_login_mgr->destination, user_path, "org.freedesktop.login1.User" };
++        assert_se(bus_call_method(bus, &user, "Kill", NULL, NULL, "i", SIGCONT) >= 0);
++        assert_se(kill(sessions[1].leader, 0) == 0);
++        assert_se(bus_call_method(bus, &user, "Terminate", NULL, NULL, NULL) >= 0);
+         sessions[1].fifo = safe_close(sessions[1].fifo);
+         wait_session_removed(bus, sessions + 1);
++        wait_count(bus, &signals.user_removed, 1);
+ 
+         for (size_t i = 0; i < ELEMENTSOF(sessions); i++) {
+                 free(sessions[i].id);
+Index: systemd/test/units/testsuite-35-coverage.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35-coverage.sh
++++ systemd/test/units/testsuite-35-coverage.sh
+@@ -103,6 +103,11 @@ InhibitorsMax=128
+ SessionsMax=128
+ StopIdleSessionSec=11s
+ UserTasksMax=512
++PowerKeyIgnoreInhibited=yes
++SuspendKeyIgnoreInhibited=yes
++HibernateKeyIgnoreInhibited=yes
++LidSwitchIgnoreInhibited=yes
++RebootKeyIgnoreInhibited=yes
+ EOF
+     # Use different legal values in each pass to detect ignored or incorrectly mapped keys.
+     for action in lock ignore; do
+@@ -179,6 +184,15 @@ EOF
+     timeout 30 bash -c 'while [[ -d /run/user/"$1" ]] || systemctl is-active --quiet user@"$1".service; do sleep .1; done' _ "$uid"
+     test ! -e /var/lib/systemd/linger/logind-bus-test
+     ! loginctl show-user logind-bus-test
++
++    # Exercise the manager method directly as well as the loginctl wrapper.
++    busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager SetUserLinger ubb "$uid" true false
++    timeout 30 bash -c 'until [[ -d /run/user/"$1" ]] && systemctl is-active --quiet user@"$1".service; do sleep .1; done' _ "$uid"
++    assert_eq "$(loginctl show-user logind-bus-test -p Linger --value)" yes
++    busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager SetUserLinger ubb "$uid" false false
++    timeout 30 bash -c 'while [[ -d /run/user/"$1" ]] || systemctl is-active --quiet user@"$1".service; do sleep .1; done' _ "$uid"
++    test ! -e /var/lib/systemd/linger/logind-bus-test
++    ! loginctl show-user logind-bus-test
+ }
+ 
+ testcase_extended_schedule() {
+@@ -445,6 +459,14 @@ EOF
+         echo 'SKIP: the fake session device has no Caps Lock LED'
+         led_name=-
+     fi
++    # Exercise persistent seat assignment and its cleanup against a real DRM
++    # device when udev supplied the ID_FOR_SEAT property required by logind.
++    # The fake input device itself is intentionally left alone because it is
++    # needed by the session controller checks below.
++    if [[ -e /sys/class/drm/card0 ]] && udevadm info -q property -p /sys/class/drm/card0 | grep -q '^ID_FOR_SEAT='; then
++        loginctl attach seat0 /sys/class/drm/card0
++        busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager AttachDevice ssb seat0 /sys/class/drm/card0 true
++    fi
+     udevadm info --wait-for-initialization=10s "$device"
+     udevadm settle
+     cat >>/run/systemd/logind.conf.d/99-integration-coverage.conf <<'EOF'
+@@ -460,4 +482,6 @@ EOF
+     logind_test_restart
+     timeout 180 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration seats \
+         "$(id -u logind-bus-test)" "$device" "$led_name"
++    loginctl flush-devices
++    busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager FlushDevices
+ }

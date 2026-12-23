@@ -1,0 +1,29 @@
+Preserve scheduled shutdown when immediate action fails
+Index: systemd/src/login/logind-dbus.c
+===================================================================
+--- systemd.orig/src/login/logind-dbus.c
++++ systemd/src/login/logind-dbus.c
+@@ -2110,7 +2110,11 @@ static int method_do_shutdown_or_sleep(
+                                          handle_action_to_string(m->delayed_action->handle),
+                                          handle_action_to_string(a->handle));
+ 
+-        /* reset case we're shorting a scheduled shutdown */
++        r = bus_manager_shutdown_or_sleep_now_or_later(m, a, error);
++        if (r < 0)
++                return r;
++
++        /* Reset in case we're short-circuiting a scheduled shutdown. */
+         m->unlink_nologin = false;
+         reset_scheduled_shutdown(m);
+ 
+@@ -2119,10 +2123,6 @@ static int method_do_shutdown_or_sleep(
+ 
+         (void) setup_wall_message_timer(m, message);
+ 
+-        r = bus_manager_shutdown_or_sleep_now_or_later(m, a, error);
+-        if (r < 0)
+-                return r;
+-
+         return sd_bus_reply_method_return(message, NULL);
+ }
+ 

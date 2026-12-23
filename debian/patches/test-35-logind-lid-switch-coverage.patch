@@ -1,0 +1,74 @@
+Description: Cover lid state and suspend behavior in TEST-35
+
+Configure logind explicitly and wait for lid state changes while checking suspend
+behavior and restoring the service configuration after the test.
+Index: systemd/test/units/testsuite-35.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35.sh
++++ systemd/test/units/testsuite-35.sh
+@@ -88,9 +88,26 @@ teardown_suspend() (
+     rm -f /run/udev/rules.d/70-logindtest-lid.rules
+     udevadm control --reload
+ 
++    rm -f /run/systemd/logind.conf.d/70-test-lid.conf
++    systemctl restart systemd-logind.service
++
+     return 0
+ )
+ 
++wait_lid_closed() {
++    local expected="$1" value
++
++    for _ in {1..100}; do
++        value=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++            org.freedesktop.login1.Manager LidClosed)
++        if [[ "$value" == "b $expected" ]]; then
++            return 0
++        fi
++        sleep .1
++    done
++    assert_eq "$value" "b $expected"
++}
++
+ testcase_suspend_on_lid() {
+     local pid input_name lid_dev
+ 
+@@ -113,6 +130,13 @@ testcase_suspend_on_lid() {
+ 
+     trap teardown_suspend RETURN
+ 
++    mkdir -p /run/systemd/logind.conf.d
++    cat >/run/systemd/logind.conf.d/70-test-lid.conf <<EOF
++[Login]
++HandleLidSwitch=suspend
++EOF
++    systemctl restart systemd-logind.service
++
+     # save pid
+     pid=$(systemctl show systemd-logind.service -p ExecMainPID --value)
+ 
+@@ -184,18 +208,24 @@ EOF
+ 
+     # close lid
+     evemu-event "$lid_dev" --sync --type 5 --code 0 --value 1
++    wait_lid_closed true
+     # need to wait for 30s suspend inhibition after boot
+     wait_suspend 31
+     # open lid again
+     evemu-event "$lid_dev" --sync --type 5 --code 0 --value 0
++    wait_lid_closed false
++    sleep 1
++    test ! -e /run/suspend.flag
+ 
+     # waiting for 30s inhibition time between suspends
+     sleep 30
+ 
+     # now closing lid should cause instant suspend
+     evemu-event "$lid_dev" --sync --type 5 --code 0 --value 1
++    wait_lid_closed true
+     wait_suspend 2
+     evemu-event "$lid_dev" --sync --type 5 --code 0 --value 0
++    wait_lid_closed false
+ 
+     assert_eq "$(systemctl show systemd-logind.service -p ExecMainPID --value)" "$pid"
+ }

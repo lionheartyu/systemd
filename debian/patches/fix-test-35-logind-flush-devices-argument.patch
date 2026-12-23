@@ -1,0 +1,11 @@
+Index: systemd/test/units/testsuite-35-coverage.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35-coverage.sh
++++ systemd/test/units/testsuite-35-coverage.sh
+@@ -483,5 +483,5 @@ EOF
+     timeout 180 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration seats \
+         "$(id -u logind-bus-test)" "$device" "$led_name"
+     loginctl flush-devices
+-    busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager FlushDevices
++    busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager FlushDevices b true
+ }

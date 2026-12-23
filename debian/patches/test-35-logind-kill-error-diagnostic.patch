@@ -1,0 +1,29 @@
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -948,9 +948,11 @@ static void test_sessions(uid_t uid) {
+         _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
+         sd_bus_slot *slots[6] = {};
+         _cleanup_(sd_bus_error_free) sd_bus_error error = SD_BUS_ERROR_NULL;
++        _cleanup_(sd_bus_error_free) sd_bus_error kill_error = SD_BUS_ERROR_NULL;
+         TestSession sessions[3] = { { .fifo = -EBADF }, { .fifo = -EBADF }, { .fifo = -EBADF } };
+         const struct passwd *pw;
+         uint64_t baseline;
++        int r;
+ 
+         assert_se(pw = getpwuid(uid));
+         /* Fork before opening the bus or any session FIFOs, so the children cannot retain them. */
+@@ -982,7 +984,11 @@ static void test_sessions(uid_t uid) {
+ 
+         log_info("Checking KillSession/KillUser signals reach the selected leader");
+         BusLocator object = session_locator(sessions);
+-        assert_se(bus_call_method(bus, &object, "Kill", NULL, NULL, "si", "leader", SIGSTOP) >= 0);
++        r = bus_call_method(bus, &object, "Kill", &kill_error, NULL, "si", "leader", SIGSTOP);
++        if (r < 0)
++                log_error("Session.Kill failed: return code %i, D-Bus error %s: %s (errno %i)",
++                          r, strna(kill_error.name), strna(kill_error.message), sd_bus_error_get_errno(&kill_error));
++        assert_se(r >= 0);
+         check_stopped(sessions[0].leader);
+         assert_se(bus_call_method(bus, bus_login_mgr, "KillSession", NULL, NULL, "ssi", sessions[0].id, "leader", SIGCONT) >= 0);
+         check_continued(sessions[0].leader);

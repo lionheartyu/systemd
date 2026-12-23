@@ -1,0 +1,186 @@
+Description: Cover logind manager properties and capability queries
+
+Exercise manager property readback and capability methods, plus session and user
+property lookups through the TEST-35 integration binary.
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -69,6 +73,30 @@ static void check_bool(sd_bus *bus, cons
+         assert_se(!!value == expected);
+ }
+ 
++static void check_capability(sd_bus *bus, const char *method) {
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        const char *value;
++
++        assert_se(bus_call_method(bus, bus_login_mgr, method, NULL, &reply, NULL) >= 0);
++        assert_se(sd_bus_message_read(reply, "s", &value) > 0);
++        assert_se(STR_IN_SET(value, "yes", "no", "challenge", "na"));
++}
++
++static bool capability_yes(sd_bus *bus, const char *method) {
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        const char *value;
++
++        assert_se(bus_call_method(bus, bus_login_mgr, method, NULL, &reply, NULL) >= 0);
++        assert_se(sd_bus_message_read(reply, "s", &value) > 0);
++        assert_se(STR_IN_SET(value, "yes", "no", "challenge", "na"));
++        return streq(value, "yes");
++}
++
++static void check_contains(const char *output, const char *expected) {
++        assert_se(output);
++        assert_se(strstr(output, expected));
++}
++
+ static void wait_count(sd_bus *bus, const unsigned *value, unsigned expected) {
+         usec_t until = now(CLOCK_MONOTONIC) + TEST_TIMEOUT;
+ 
+@@ -109,6 +137,15 @@ static void check_lookup(sd_bus *bus, co
+         assert_se(streq(path, expected));
+ }
+ 
++static void check_lookup_name(sd_bus *bus, const char *method, const char *argument, const char *expected) {
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        const char *path;
++
++        assert_se(bus_call_method(bus, bus_login_mgr, method, NULL, &reply, "s", argument) >= 0);
++        assert_se(sd_bus_message_read(reply, "o", &path) > 0);
++        assert_se(streq(path, expected));
++}
++
+ static void wait_session_removed(sd_bus *bus, TestSession *s) {
+         _cleanup_(sd_bus_error_free) sd_bus_error error = SD_BUS_ERROR_NULL;
+         usec_t until = now(CLOCK_MONOTONIC) + TEST_TIMEOUT;
+@@ -224,6 +261,12 @@ static void check_session_properties(sd_
+         check_lookup(bus, "GetUser", "u", uid, path);
+         check_lookup(bus, "GetUserByPID", "u", (uint32_t) s->leader, path);
+         check_lookup(bus, "GetSessionByPID", "u", (uint32_t) s->leader, s->path);
++        reply = sd_bus_message_unref(reply);
++        assert_se(bus_get_property(bus, &object, "Seat", NULL, &reply, "(so)") >= 0);
++        const char *seat_id, *seat_path;
++        assert_se(sd_bus_message_read(reply, "(so)", &seat_id, &seat_path) > 0);
++        assert_se(streq(seat_id, ""));
++        assert_se(streq(seat_path, "/"));
+         assert_se(bus_get_property_trivial(bus, &object, "Leader", NULL, 'u', &leader) >= 0);
+         assert_se(leader == (uint32_t) s->leader);
+         assert_se(bus_get_property_trivial(bus, &object, "VTNr", NULL, 'u', &vt) >= 0);
+@@ -277,6 +320,13 @@ static void check_user(sd_bus *bus, cons
+                                 found |= 1U << i;
+                         }
+         assert_se(found == 3);
++
++        reply = sd_bus_message_unref(reply);
++        assert_se(bus_get_property(bus, &object, "Display", NULL, &reply, "(so)") >= 0);
++        const char *display_id, *display_path;
++        assert_se(sd_bus_message_read(reply, "(so)", &display_id, &display_path) > 0);
++        assert_se(streq(display_id, sessions[0].id));
++        assert_se(streq(display_path, sessions[0].path));
+ }
+ 
+ static void run_loginctl(const char *arg1, const char *arg2, const char *arg3) {
+@@ -348,10 +464,14 @@ static void check_hints(sd_bus *bus, Tes
+         check_bool(bus, &user, "IdleHint", true);
+         assert_se(get_u64(bus, &user, "IdleSinceHint") >= realtime);
+         assert_se(get_u64(bus, &user, "IdleSinceHintMonotonic") >= before);
++        check_bool(bus, bus_login_mgr, "IdleHint", true);
++        assert_se(get_u64(bus, bus_login_mgr, "IdleSinceHint") >= realtime);
++        assert_se(get_u64(bus, bus_login_mgr, "IdleSinceHintMonotonic") >= before);
+         BusLocator object = session_locator(sessions);
+         assert_se(bus_call_method(bus, &object, "SetIdleHint", NULL, NULL, "b", false) >= 0);
+         check_bool(bus, &object, "IdleHint", false);
+         check_bool(bus, &user, "IdleHint", false);
++        check_bool(bus, bus_login_mgr, "IdleHint", false);
+ }
+ 
+ static void check_stopped(pid_t pid) {
+@@ -539,6 +659,56 @@ static void check_schedule(sd_bus *bus,
+         assert_se(actual == timestamp);
+ }
+ 
++static void check_string_array_property(sd_bus *bus, const char *property) {
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        const char *value;
++
++        assert_se(bus_get_property(bus, bus_login_mgr, property, NULL, &reply, "as") >= 0);
++        assert_se(sd_bus_message_enter_container(reply, 'a', "s") > 0);
++        while (sd_bus_message_read(reply, "s", &value) > 0)
++                assert_se(value);
++        assert_se(sd_bus_message_exit_container(reply) >= 0);
++}
++
++static void check_manager_properties(sd_bus *bus) {
++        _cleanup_free_ char *bootloader_entry = NULL;
++        _cleanup_free_ char *value = NULL;
++        uint32_t n_autovts;
++        uint64_t number;
++        uint64_t bootloader_menu;
++        int boolean;
++
++        assert_se(bus_get_property_trivial(bus, bus_login_mgr, "NAutoVTs", NULL, 'u', &n_autovts) >= 0);
++        assert_se(n_autovts > 0);
++
++        check_string_array_property(bus, "KillOnlyUsers");
++        check_string_array_property(bus, "KillExcludeUsers");
++        check_string_array_property(bus, "BootLoaderEntries");
++        FOREACH_STRING(property, "EnableWallMessages", "KillUserProcesses", "RebootToFirmwareSetup",
++                       "IdleHint", "PreparingForShutdown", "PreparingForSleep", "Docked", "LidClosed",
++                       "OnExternalPower", "RemoveIPC") {
++                assert_se(bus_get_property_trivial(bus, bus_login_mgr, property, NULL, 'b', &boolean) >= 0);
++                assert_se(IN_SET(boolean, 0, 1));
++        }
++        FOREACH_STRING(property, "WallMessage", "RebootParameter", "RebootToBootLoaderEntry", "IdleAction",
++                       "HandlePowerKey", "HandlePowerKeyLongPress", "HandleRebootKey", "HandleRebootKeyLongPress",
++                       "HandleSuspendKey", "HandleSuspendKeyLongPress", "HandleHibernateKey", "HandleHibernateKeyLongPress",
++                       "HandleLidSwitch", "HandleLidSwitchExternalPower", "HandleLidSwitchDocked",
++                       "BlockInhibited", "DelayInhibited") {
++                value = mfree(value);
++                assert_se(bus_get_property_string(bus, bus_login_mgr, property, NULL, &value) >= 0);
++        }
++        FOREACH_STRING(property, "InhibitDelayMaxUSec", "UserStopDelayUSec", "HoldoffTimeoutUSec", "IdleActionUSec",
++                       "RuntimeDirectorySize", "RuntimeDirectoryInodesMax", "InhibitorsMax", "NCurrentInhibitors",
++                       "SessionsMax", "NCurrentSessions", "UserTasksMax")
++                assert_se(bus_get_property_trivial(bus, bus_login_mgr, property, NULL, 't', &number) >= 0);
++
++        assert_se(bus_get_property_trivial(bus, bus_login_mgr, "RebootToFirmwareSetup", NULL, 'b', &boolean) >= 0);
++        assert_se(bus_get_property_trivial(bus, bus_login_mgr, "RebootToBootLoaderMenu", NULL, 't', &bootloader_menu) >= 0);
++        assert_se(bus_get_property_string(bus, bus_login_mgr, "RebootToBootLoaderEntry", NULL, &bootloader_entry) >= 0);
++        (void) bootloader_menu;
++}
++
+ static void cancel_schedule(sd_bus *bus, bool expected) {
+         _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
+         int cancelled;
+@@ -556,6 +726,11 @@ static void test_schedule(void) {
+         int enabled;
+ 
+         assert_se(sd_bus_open_system(&bus) >= 0);
++        check_manager_properties(bus);
++        FOREACH_STRING(method, "CanPowerOff", "CanReboot", "CanHalt", "CanSuspend", "CanHibernate",
++                       "CanHybridSleep", "CanSuspendThenHibernate", "CanRebootParameter",
++                       "CanRebootToFirmwareSetup", "CanRebootToBootLoaderMenu", "CanRebootToBootLoaderEntry")
++                check_capability(bus, method);
+         assert_se(bus_get_property_string(bus, bus_login_mgr, "WallMessage", NULL, &wall) >= 0);
+         assert_se(bus_get_property_trivial(bus, bus_login_mgr, "EnableWallMessages", NULL, 'b', &enabled) >= 0);
+         cancel_schedule(bus, false);
+@@ -904,6 +1202,7 @@ static void test_seats(uid_t uid) {
+         check_string(bus, &seat, "Id", "seat0");
+         check_bool(bus, &seat, "CanTTY", true);
+         check_bool(bus, &seat, "CanMultiSession", true);
++        check_lookup_name(bus, "GetSeat", "seat0", "/org/freedesktop/login1/seat/seat0");
+         assert_se(bus_get_property(bus, &seat, "Sessions", NULL, &reply, "a(so)") >= 0);
+         assert_se(sd_bus_message_enter_container(reply, 'a', "(so)") > 0);
+         while (sd_bus_message_read(reply, "(so)", &id, &path) > 0)
+Index: systemd/test/units/testsuite-35-coverage.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35-coverage.sh
++++ systemd/test/units/testsuite-35-coverage.sh
+@@ -49,6 +49,7 @@ testcase_extended_dbus_sessions() {
+     logind_test_setup
+     baseline=$(logind_test_property NCurrentSessions)
+     baseline=${baseline#t }
++    echo 'UserStopDelaySec=2s' >>/run/systemd/logind.conf.d/99-integration-coverage.conf
+     echo "SessionsMax=$((baseline + 2))" >>/run/systemd/logind.conf.d/99-integration-coverage.conf
+     logind_test_restart
+     uid=$(id -u logind-bus-test)

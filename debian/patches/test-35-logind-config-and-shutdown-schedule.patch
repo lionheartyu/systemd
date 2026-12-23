@@ -1,0 +1,248 @@
+Description: Check logind configuration, runtime quotas and shutdown scheduling
+ Verify explicit configuration readback and invalid-value fallback, real runtime
+ tmpfs sizing and inode exhaustion, linger cleanup, and dry-run scheduling with
+ exact timestamps, cancellation, file cleanup and reboot parameter restoration.
+ Configuration-only assertions do not claim hardware action coverage.
+Author: dongshengyuan <dongshengyuan@uniontech.com>
+Forwarded: no
+Last-Update: 2026-12-21
+--- a/src/login/test-logind-integration.c
++++ b/src/login/test-logind-integration.c
+@@ -494,0 +495,122 @@ static void test_inhibitors(void) {
++static void check_schedule(sd_bus *bus, const char *expected, uint64_t timestamp) {
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        const char *type;
++        uint64_t actual;
++
++        assert_se(bus_get_property(bus, bus_login_mgr, "ScheduledShutdown", NULL, &reply, "(st)") >= 0);
++        assert_se(sd_bus_message_read(reply, "(st)", &type, &actual) > 0);
++        assert_se(streq(type, expected));
++        assert_se(actual == timestamp);
++}
++
++static void cancel_schedule(sd_bus *bus, bool expected) {
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        int cancelled;
++
++        assert_se(bus_call_method(bus, bus_login_mgr, "CancelScheduledShutdown", NULL, &reply, NULL) >= 0);
++        assert_se(sd_bus_message_read(reply, "b", &cancelled) > 0);
++        assert_se(!!cancelled == expected);
++        check_schedule(bus, "", USEC_INFINITY);
++        assert_se(access("/run/systemd/shutdown/scheduled", F_OK) < 0 && errno == ENOENT);
++}
++
++static void test_schedule(void) {
++        _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
++        _cleanup_free_ char *wall = NULL, *parameter = NULL;
++        int enabled;
++
++        assert_se(sd_bus_open_system(&bus) >= 0);
++        assert_se(bus_get_property_string(bus, bus_login_mgr, "WallMessage", NULL, &wall) >= 0);
++        assert_se(bus_get_property_trivial(bus, bus_login_mgr, "EnableWallMessages", NULL, 'b', &enabled) >= 0);
++        cancel_schedule(bus, false);
++        FOREACH_STRING(text, "test-35 wall message", "") {
++                for (int b = 0; b < 2; b++) {
++                        assert_se(bus_call_method(bus, bus_login_mgr, "SetWallMessage", NULL, NULL, "sb", text, b) >= 0);
++                        check_string(bus, bus_login_mgr, "WallMessage", text);
++                        check_bool(bus, bus_login_mgr, "EnableWallMessages", b);
++                        /* Repeated requests must also preserve the state. */
++                        assert_se(bus_call_method(bus, bus_login_mgr, "SetWallMessage", NULL, NULL, "sb", text, b) >= 0);
++                }
++        }
++        assert_se(bus_call_method(bus, bus_login_mgr, "SetWallMessage", NULL, NULL, "sb", "test-35 schedule", false) >= 0);
++        FOREACH_STRING(type, "poweroff", "reboot", "halt") {
++                _cleanup_free_ char *request = strjoin("dry-", type), *contents = NULL, *mode = strjoin("MODE=", type);
++                usec_t stamp = now(CLOCK_REALTIME) + USEC_PER_HOUR;
++
++                assert_se(request && mode);
++                /* Even if cleanup fails these requests can never shut down the guest. */
++                assert_se(bus_call_method(bus, bus_login_mgr, "ScheduleShutdown", NULL, NULL, "st", request, stamp) >= 0);
++                check_schedule(bus, type, stamp);
++                assert_se(read_full_file("/run/systemd/shutdown/scheduled", &contents, NULL) >= 0);
++                assert_se(strstr(contents, mode));
++                char usec[DECIMAL_STR_MAX(uint64_t) + STRLEN("USEC=")];
++                xsprintf(usec, "USEC=%" PRIu64, stamp);
++                assert_se(strstr(contents, usec));
++                assert_se(strstr(contents, "WARN_WALL=0"));
++                cancel_schedule(bus, true);
++                cancel_schedule(bus, false);
++        }
++        FOREACH_STRING(type, "", "unknown", "suspend", "dry-suspend")
++                expect_error(bus, bus_login_mgr, "ScheduleShutdown", SD_BUS_ERROR_INVALID_ARGS, "st", type, now(CLOCK_REALTIME));
++        check_schedule(bus, "", USEC_INFINITY);
++
++        log_info("Checking expiry of a dry-run shutdown schedule");
++        assert_se(bus_call_method(bus, bus_login_mgr, "ScheduleShutdown", NULL, NULL, "st", "dry-poweroff",
++                                  now(CLOCK_REALTIME) + USEC_PER_SEC) >= 0);
++        usec_t until = now(CLOCK_MONOTONIC) + TEST_TIMEOUT;
++        while (access("/run/systemd/shutdown/scheduled", F_OK) >= 0) {
++                assert_se(now(CLOCK_MONOTONIC) < until);
++                usleep(100 * USEC_PER_MSEC);
++        }
++        check_schedule(bus, "", USEC_INFINITY);
++        check_bool(bus, bus_login_mgr, "PreparingForShutdown", false);
++        check_bool(bus, bus_login_mgr, "PreparingForSleep", false);
++
++        assert_se(bus_get_property_string(bus, bus_login_mgr, "RebootParameter", NULL, &parameter) >= 0);
++        assert_se(bus_call_method(bus, bus_login_mgr, "SetRebootParameter", NULL, NULL, "s", "test-35") >= 0);
++        check_string(bus, bus_login_mgr, "RebootParameter", "test-35");
++        assert_se(bus_call_method(bus, bus_login_mgr, "SetRebootParameter", NULL, NULL, "s", "") >= 0);
++        check_string(bus, bus_login_mgr, "RebootParameter", "");
++        expect_error(bus, bus_login_mgr, "SetRebootParameter", SD_BUS_ERROR_INVALID_ARGS, "s", "\xc3\xa9");
++        assert_se(bus_call_method(bus, bus_login_mgr, "SetRebootParameter", NULL, NULL, "s", parameter) >= 0);
++        assert_se(bus_call_method(bus, bus_login_mgr, "SetWallMessage", NULL, NULL, "sb", wall, enabled) >= 0);
++}
++
++static void test_runtime(uid_t uid) {
++        _cleanup_free_ char *directory = NULL;
++        const struct passwd *pw;
++        unsigned n;
++
++        assert_se(pw = getpwuid(uid));
++        assert_se(asprintf(&directory, "/run/user/"UID_FMT"/test-35-inodes", uid) >= 0);
++        assert_se(setresgid(pw->pw_gid, pw->pw_gid, pw->pw_gid) >= 0);
++        assert_se(setresuid(uid, uid, uid) >= 0);
++        assert_se(mkdir(directory, 0700) >= 0);
++        assert_se(chdir(directory) >= 0);
++        for (n = 0; n < 256; n++) {
++                char filename[DECIMAL_STR_MAX(unsigned)];
++                int fd;
++
++                xsprintf(filename, "%u", n);
++                fd = open(filename, O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC, 0600);
++                if (fd < 0) {
++                        assert_se(errno == ENOSPC);
++                        break;
++                }
++                safe_close(fd);
++        }
++        assert_se(n > 0 && n < 128);
++        assert_se(unlink("0") >= 0);
++        _cleanup_close_ int fd = open("recovered", O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC, 0600);
++        assert_se(fd >= 0);
++        assert_se(unlink("recovered") >= 0);
++        for (unsigned i = 1; i < n; i++) {
++                char filename[DECIMAL_STR_MAX(unsigned)];
++
++                xsprintf(filename, "%u", i);
++                assert_se(unlink(filename) >= 0);
++        }
++        assert_se(chdir("/") >= 0);
++        assert_se(rmdir(directory) >= 0);
++}
++
+@@ -576,0 +699,4 @@ int main(int argc, char *argv[]) {
++        else if (streq(argv[1], "schedule"))
++                test_schedule();
++        else if (streq(argv[1], "runtime"))
++                test_runtime(uid);
+--- a/test/units/testsuite-35-coverage.sh
++++ b/test/units/testsuite-35-coverage.sh
+@@ -11,0 +12 @@ logind_test_cleanup() (
++    busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CancelScheduledShutdown
+@@ -61,0 +63,105 @@ testcase_extended_inhibitors() {
++}
++
++testcase_extended_config() {
++    local row property expected key action
++
++    logind_test_setup
++    cat >>/run/systemd/logind.conf.d/99-integration-coverage.conf <<EOF
++NAutoVTs=4
++ReserveVT=5
++KillOnlyUsers=logind-bus-test
++KillExcludeUsers=root logind-test-user
++InhibitDelayMaxSec=2s
++UserStopDelaySec=3s
++HoldoffTimeoutSec=0
++IdleAction=ignore
++IdleActionSec=7s
++RuntimeDirectorySize=16M
++RuntimeDirectoryInodesMax=128
++RemoveIPC=yes
++InhibitorsMax=128
++SessionsMax=128
++StopIdleSessionSec=11s
++UserTasksMax=512
++EOF
++    # Use different legal values in each pass to detect ignored or incorrectly mapped keys.
++    for action in lock ignore; do
++        for key in HandlePowerKey HandlePowerKeyLongPress HandleRebootKey HandleRebootKeyLongPress \
++                   HandleSuspendKey HandleSuspendKeyLongPress HandleHibernateKey HandleHibernateKeyLongPress \
++                   HandleLidSwitch HandleLidSwitchExternalPower HandleLidSwitchDocked; do
++            echo "$key=$action" >>/run/systemd/logind.conf.d/99-integration-coverage.conf
++        done
++        systemctl restart systemd-logind.service
++        for property in HandlePowerKey HandlePowerKeyLongPress HandleRebootKey HandleRebootKeyLongPress \
++                        HandleSuspendKey HandleSuspendKeyLongPress HandleHibernateKey HandleHibernateKeyLongPress \
++                        HandleLidSwitch HandleLidSwitchExternalPower HandleLidSwitchDocked; do
++            assert_eq "$(logind_test_property "$property")" "s \"$action\""
++        done
++    done
++
++    while IFS='|' read -r property expected; do
++        assert_eq "$(logind_test_property "$property")" "$expected"
++    done <<'EOF'
++NAutoVTs|u 4
++KillOnlyUsers|as 1 "logind-bus-test"
++KillExcludeUsers|as 2 "root" "logind-test-user"
++InhibitDelayMaxUSec|t 2000000
++UserStopDelayUSec|t 3000000
++HoldoffTimeoutUSec|t 0
++IdleAction|s "ignore"
++IdleActionUSec|t 7000000
++RuntimeDirectorySize|t 16777216
++RuntimeDirectoryInodesMax|t 128
++RemoveIPC|b true
++InhibitorsMax|t 128
++SessionsMax|t 128
++StopIdleSessionUSec|t 11000000
++UserTasksMax|t 18446744073709551615
++EOF
++
++    # Bad values must not replace a preceding valid assignment.
++    cat >>/run/systemd/logind.conf.d/99-integration-coverage.conf <<EOF
++NAutoVTs=not-a-number
++InhibitDelayMaxSec=not-a-time
++IdleAction=not-an-action
++RemoveIPC=not-a-boolean
++RuntimeDirectorySize=not-a-size
++InhibitorsMax=-1
++EOF
++    systemctl restart systemd-logind.service
++    for row in 'NAutoVTs|u 4' 'InhibitDelayMaxUSec|t 2000000' 'IdleAction|s "ignore"' \
++               'RemoveIPC|b true' 'RuntimeDirectorySize|t 16777216' 'InhibitorsMax|t 128'; do
++        IFS='|' read -r property expected <<<"$row"
++        assert_eq "$(logind_test_property "$property")" "$expected"
++    done
++}
++
++testcase_extended_runtime_and_linger() {
++    local uid
++
++    logind_test_setup
++    uid=$(id -u logind-bus-test)
++    cat >>/run/systemd/logind.conf.d/99-integration-coverage.conf <<EOF
++RuntimeDirectorySize=16M
++RuntimeDirectoryInodesMax=128
++EOF
++    systemctl restart systemd-logind.service
++    loginctl enable-linger logind-bus-test
++    timeout 30 bash -c 'until [[ -d /run/user/"$1" ]] && systemctl is-active --quiet user@"$1".service; do sleep .1; done' _ "$uid"
++    assert_eq "$(loginctl show-user logind-bus-test -p Linger --value)" yes
++    assert_eq "$(loginctl show-user logind-bus-test -p State --value)" lingering
++    assert_eq "$(stat -c '%u:%g:%a' "/run/user/$uid")" "$uid:$(id -g logind-bus-test):700"
++    assert_eq "$(findmnt -n -o FSTYPE --target "/run/user/$uid")" tmpfs
++    assert_eq "$(stat -f -c '%c' "/run/user/$uid")" 128
++    assert_eq "$(( $(stat -f -c '%b' "/run/user/$uid") * $(stat -f -c '%S' "/run/user/$uid") ))" 16777216
++    timeout 30 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration runtime "$uid"
++    loginctl disable-linger logind-bus-test
++    timeout 30 bash -c 'while [[ -d /run/user/"$1" ]] || systemctl is-active --quiet user@"$1".service; do sleep .1; done' _ "$uid"
++    test ! -e /var/lib/systemd/linger/logind-bus-test
++    ! loginctl show-user logind-bus-test
++}
++
++testcase_extended_schedule() {
++    logind_test_setup
++    timeout 90 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration schedule "$(id -u logind-bus-test)"
++    test ! -e /run/systemd/shutdown/scheduled

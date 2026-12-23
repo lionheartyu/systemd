@@ -1,0 +1,55 @@
+Clear User.Display when its session stops
+Index: systemd/src/login/logind-session.c
+===================================================================
+--- systemd.orig/src/login/logind-session.c
++++ systemd/src/login/logind-session.c
+@@ -597,7 +597,7 @@ int session_load(Session *s) {
+                 k = parse_boolean(is_display);
+                 if (k < 0)
+                         log_warning_errno(k, "Failed to parse IS_DISPLAY session property: %m");
+-                else if (k > 0)
++                else if (k > 0 && !s->stopping)
+                         s->user->display = s;
+         }
+ 
+@@ -870,6 +870,7 @@ static int session_stop_scope(Session *s
+ }
+ 
+ int session_stop(Session *s, bool force) {
++        Session *old_display;
+         int r;
+ 
+         assert(s);
+@@ -886,6 +887,8 @@ int session_stop(Session *s, bool force)
+         if (s->stopping)
+                 return 0;
+ 
++        old_display = s->user->display;
++
+         s->timer_event_source = sd_event_source_unref(s->timer_event_source);
+         s->leader_pidfd_event_source = sd_event_source_unref(s->leader_pidfd_event_source);
+ 
+@@ -905,6 +908,9 @@ int session_stop(Session *s, bool force)
+         session_save(s);
+         user_save(s->user);
+ 
++        if (old_display != s->user->display)
++                user_send_changed(s->user, "Display", NULL);
++
+         return r;
+ }
+ 
+Index: systemd/src/login/logind-user.c
+===================================================================
+--- systemd.orig/src/login/logind-user.c
++++ systemd/src/login/logind-user.c
+@@ -802,6 +802,9 @@ void user_elect_display(User *u) {
+          * stable, but we "upgrade" to better choices. */
+         log_debug("Electing new display for user %s", u->user_record->user_name);
+ 
++        if (u->display && u->display->stopping)
++                u->display = NULL;
++
+         LIST_FOREACH(sessions_by_user, s, u->sessions) {
+                 if (!elect_display_filter(s)) {
+                         log_debug("Ignoring session %s", s->id);

@@ -1,0 +1,79 @@
+Description: Add a scoped TEST-35 logind coverage runner
+
+Run TEST-35 with coverage enabled and report line, function, and branch coverage
+for the logind implementation files.
+--- /dev/null
++++ b/test/TEST-35-LOGIN/run-coverage.sh
+@@ -0,0 +1,72 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: LGPL-2.1-or-later
++set -euo pipefail
++
++# Run the complete TEST-35 in a fresh QEMU guest and report only logind*.c.
++repo_root=$(realpath "$(dirname "$0")/../..")
++build_dir=${BUILD_DIR:-$repo_root/build-coverage}
++
++if (( EUID != 0 )); then
++    echo 'Run this script with sudo; TEST-35 creates a QEMU test image.' >&2
++    exit 1
++fi
++if [[ $(meson configure "$build_dir" | awk '$1 == "b_coverage" {print $2}') != true ]]; then
++    echo "Coverage is not enabled in $build_dir" >&2
++    exit 1
++fi
++
++lcov_home=$(mktemp -d /tmp/logind-lcov-home.XXXXXX)
++artifact_dir=$(mktemp -d /tmp/logind-integration-coverage.XXXXXX)
++cat >"$lcov_home/.lcovrc" <<'EOF'
++lcov_branch_coverage = 1
++genhtml_branch_coverage = 1
++EOF
++
++echo "LCOV configuration: $lcov_home/.lcovrc"
++echo "Test artifacts: $artifact_dir"
++make_args=(
++    "BUILD_DIR=$build_dir"
++    "ARTIFACT_DIRECTORY=$artifact_dir"
++    TEST_NO_NSPAWN=1
++    QEMU_MEM=4G
++    QEMU_SMP=2
++)
++if [[ -n "${INITRD:-}" ]]; then
++    make_args+=("INITRD=$INITRD")
++fi
++env HOME="$lcov_home" make -C "$repo_root/test/TEST-35-LOGIN" \
++    "${make_args[@]}" clean setup run
++
++trace="$artifact_dir/TEST-35-LOGIN.coverage-info"
++filtered="$artifact_dir/TEST-35-LOGIN.logind.info"
++lcov --rc lcov_branch_coverage=1 --extract "$trace" \
++    '*/src/login/logind*.c' --output-file "$filtered"
++if [[ $(awk '/^SF:/ {n++} END {print n+0}' "$filtered") != 17 ]]; then
++    echo 'Expected 17 logind C files in the coverage trace.' >&2
++    exit 1
++fi
++
++read -r lines_hit lines_found funcs_hit funcs_found branches_hit branches_found < <(
++    awk -F: '/^LH:/ {lh += $2} /^LF:/ {lf += $2} /^FNH:/ {fnh += $2} /^FNF:/ {fnf += $2} /^BRH:/ {brh += $2} /^BRF:/ {brf += $2}
++             END {print lh, lf, fnh, fnf, brh, brf}' "$filtered")
++if (( lines_found == 0 || funcs_found == 0 || branches_found == 0 )); then
++    echo 'Coverage trace is missing line, function or branch data.' >&2
++    exit 1
++fi
++
++printf '\n%-12s %12s %12s %12s\n' 'Metric' 'Observed' 'Target' 'Missing'
++failed=0
++for row in "lines:$lines_hit:$lines_found:80" \
++           "functions:$funcs_hit:$funcs_found:90" \
++           "branches:$branches_hit:$branches_found:80"; do
++    IFS=: read -r name hit found percent <<<"$row"
++    required=$(( (found * percent + 99) / 100 ))
++    missing=$(( required > hit ? required - hit : 0 ))
++    printf '%-12s %5d/%-6d %5d/%-6d %12d\n' "$name" "$hit" "$found" "$required" "$found" "$missing"
++    if (( missing > 0 )); then
++        failed=1
++    fi
++done
++echo "Filtered trace: $filtered"
++echo 'Functional coverage requires reviewing all 285 named points against passed assertions; this script does not infer it from code coverage.'
++exit "$failed"

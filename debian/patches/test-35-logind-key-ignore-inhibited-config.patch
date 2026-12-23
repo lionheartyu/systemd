@@ -1,0 +1,21 @@
+Index: systemd/test/units/testsuite-35-coverage.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35-coverage.sh
++++ systemd/test/units/testsuite-35-coverage.sh
+@@ -674,12 +674,16 @@ EOF
+     cat >>/run/systemd/logind.conf.d/99-integration-coverage.conf <<'EOF'
+ HandlePowerKey=ignore
+ HandlePowerKeyLongPress=lock
++PowerKeyIgnoreInhibited=yes
+ HandleRebootKey=ignore
+ HandleRebootKeyLongPress=lock
++RebootKeyIgnoreInhibited=yes
+ HandleSuspendKey=ignore
+ HandleSuspendKeyLongPress=lock
++SuspendKeyIgnoreInhibited=yes
+ HandleHibernateKey=ignore
+ HandleHibernateKeyLongPress=lock
++HibernateKeyIgnoreInhibited=yes
+ EOF
+     logind_test_restart
+     systemd-inhibit --what=handle-power-key:handle-suspend-key:handle-hibernate-key:handle-reboot-key:handle-lid-switch \

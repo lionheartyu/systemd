@@ -1,0 +1,19 @@
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -1830,6 +1830,14 @@ int main(int argc, char *argv[]) {
+                 test_schedule();
+         else if (streq(argv[1], "runtime"))
+                 test_runtime(uid);
++        else if (streq(argv[1], "remove-ipc")) {
++                int remove_ipc;
++
++                assert_se(argc == 4);
++                remove_ipc = parse_boolean(argv[3]);
++                assert_se(remove_ipc >= 0);
++                test_remove_ipc(uid, remove_ipc > 0);
++        }
+         else if (streq(argv[1], "power-authorization"))
+                 test_power_authorization(uid);
+         else if (STR_IN_SET(argv[1], "power", "power-timeout")) {

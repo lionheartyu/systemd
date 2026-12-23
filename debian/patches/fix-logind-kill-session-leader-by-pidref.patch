@@ -1,0 +1,24 @@
+Description: Signal a logind session leader through its PID reference
+ A session scope has no main process, so KillUnit with "main" fails when
+ Session.Kill or KillSession selects "leader". Send the signal to logind's
+ recorded leader PID reference, as upstream does, while retaining scope
+ signalling for "all".
+Author: dongshengyuan <dongshengyuan@uniontech.com>
+Forwarded: no
+Last-Update: 2026-12-21
+---
+Index: systemd/src/login/logind-session.c
+===================================================================
+--- systemd.orig/src/login/logind-session.c
++++ systemd/src/login/logind-session.c
+@@ -1337,6 +1337,10 @@ SessionState session_get_state(Session *
+ int session_kill(Session *s, KillWho who, int signo) {
+         assert(s);
+ 
++        /* Session scopes have no main process. Address the recorded leader directly. */
++        if (who == KILL_LEADER)
++                return pidref_kill(&s->leader, signo);
++
+         if (!s->scope)
+                 return -ESRCH;
+ 

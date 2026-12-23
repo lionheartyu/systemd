@@ -1,0 +1,76 @@
+Index: systemd/test/units/testsuite-35-coverage.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35-coverage.sh
++++ systemd/test/units/testsuite-35-coverage.sh
+@@ -278,6 +278,7 @@ boot_loader_entries_cleanup() (
+ 
+ testcase_extended_schedule_survives_failed_action() {
+     local masked=/run/systemd/system/poweroff.target
++    local scheduled expected
+ 
+     logind_test_setup
+     test ! -e "$masked" && test ! -L "$masked"
+@@ -285,10 +286,12 @@ testcase_extended_schedule_survives_fail
+ 
+     # Schedule a valid future action first, then make the immediate action
+     # fail at StartUnit. The pending schedule must remain intact.
++    scheduled=$(date -d '+10 minutes' '+%s000000')
+     busctl call org.freedesktop.login1 /org/freedesktop/login1 \
+-        org.freedesktop.login1.Manager ScheduleShutdown st poweroff "$(date -d '+10 minutes' '+%s000000')"
+-    assert_in 'poweroff' "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
+-        org.freedesktop.login1.Manager ScheduledShutdown)"
++        org.freedesktop.login1.Manager ScheduleShutdown st poweroff "$scheduled"
++    expected="(st) \"poweroff\" $scheduled"
++    assert_eq "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager ScheduledShutdown)" "$expected"
+     ln -s /dev/null "$masked"
+     systemctl daemon-reload
+     if busctl call org.freedesktop.login1 /org/freedesktop/login1 \
+@@ -296,8 +299,8 @@ testcase_extended_schedule_survives_fail
+         echo 'PowerOff unexpectedly succeeded with a masked target' >&2
+         return 1
+     fi
+-    assert_in 'poweroff' "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
+-        org.freedesktop.login1.Manager ScheduledShutdown)"
++    assert_eq "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager ScheduledShutdown)" "$expected"
+ }
+ 
+ schedule_failed_action_cleanup() (
+@@ -311,7 +314,7 @@ schedule_failed_action_cleanup() (
+ )
+ 
+ testcase_extended_user_display_cleared_on_session_stop() {
+-    local uid session user_path
++    local uid session user_path state_file
+ 
+     logind_test_setup
+     echo 'UserStopDelaySec=30s' >>/run/systemd/logind.conf.d/99-integration-coverage.conf
+@@ -329,8 +332,13 @@ testcase_extended_user_display_cleared_o
+     assert_in "\"$session\"" "$(busctl get-property org.freedesktop.login1 "$user_path" \
+         org.freedesktop.login1.User Display)"
+ 
+-    loginctl terminate-session "$session"
+-    timeout 30 bash -c 'while loginctl --no-legend | awk '\''$3 == "logind-test-user" { found=1 } END { exit !found }'\''; do sleep .1; done'
++    # Recreate the persisted state observed when logind restarts while a
++    # session is stopping. The stopping session must not be restored as the
++    # user's display.
++    state_file="/run/systemd/sessions/$session"
++    test -f "$state_file"
++    sed -i 's/^STATE=.*/STATE=closing/' "$state_file"
++    logind_test_restart
+     assert_eq "$(busctl get-property org.freedesktop.login1 "$user_path" \
+         org.freedesktop.login1.User Display)" '(so) "" "/"'
+ }
+@@ -344,6 +352,11 @@ display_cleanup() (
+ 
+ testcase_extended_empty_kill_exclude_users() {
+     logind_test_setup
++
++    # The default applies only when the option is unset.
++    assert_eq "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager KillExcludeUsers)" 'as 1 "root"'
++
+     echo 'KillExcludeUsers=' >>/run/systemd/logind.conf.d/99-integration-coverage.conf
+     logind_test_restart
+ 

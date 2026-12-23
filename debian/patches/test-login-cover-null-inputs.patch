@@ -1,0 +1,23 @@
+Description: Cover NULL input handling in login unit tests
+ Add assertions for NULL input to the seven enum-from-string helpers tested
+ by test-login-tables and to session_id_valid() in test-login-shared.
+ These checks cover the eight missing NULL-input cases in the current
+ 41-item unit logic checklist without changing production code.
+Author: dongshengyuan <dongshengyuan@uniontech.com>
+Forwarded: no
+Last-Update: 2026-12-21
+--- a/src/login/test-login-shared.c
++++ b/src/login/test-login-shared.c
+@@ -10,0 +11 @@ TEST(session_id_valid) {
++        assert_se(!session_id_valid(NULL));
+--- a/src/login/test-login-tables.c
++++ b/src/login/test-login-tables.c
+@@ -18,0 +19,8 @@ int main(int argc, char **argv) {
++        assert_se(handle_action_from_string(NULL) == -EINVAL);
++        assert_se(inhibit_mode_from_string(NULL) == -EINVAL);
++        assert_se(kill_who_from_string(NULL) == -EINVAL);
++        assert_se(session_class_from_string(NULL) == -EINVAL);
++        assert_se(session_state_from_string(NULL) == -EINVAL);
++        assert_se(session_type_from_string(NULL) == -EINVAL);
++        assert_se(user_state_from_string(NULL) == -EINVAL);
++

@@ -1,0 +1,14 @@
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -108,0 +109 @@ static void check_capability(sd_bus *bus
++        _cleanup_(sd_bus_error_free) sd_bus_error error = SD_BUS_ERROR_NULL;
+@@ -110,0 +112 @@ static void check_capability(sd_bus *bus
++        int r;
+@@ -112 +114,4 @@ static void check_capability(sd_bus *bus
+-        assert_se(bus_call_method(bus, bus_login_mgr, method, NULL, &reply, NULL) >= 0);
++        r = bus_call_method(bus, bus_login_mgr, method, &error, &reply, NULL);
++        if (r < 0)
++                log_error("%s failed: %s", method, bus_error_message(&error, r));
++        assert_se(r >= 0);

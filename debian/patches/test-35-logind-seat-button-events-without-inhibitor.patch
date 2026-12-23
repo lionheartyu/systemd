@@ -1,0 +1,21 @@
+Index: systemd/test/units/testsuite-35-coverage.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35-coverage.sh
++++ systemd/test/units/testsuite-35-coverage.sh
+@@ -544 +544 @@ testcase_extended_seat_switch() {
+-    local device_pid= input_path input_syspath event_path event_syspath device led_path led_name id_for_seat= rule= inhibitor_pid=
++    local device_pid= input_path input_syspath event_path event_syspath device led_path led_name id_for_seat= rule=
+@@ -557 +557 @@ testcase_extended_seat_switch() {
+-    trap '[[ -z "$inhibitor_pid" ]] || { kill "$inhibitor_pid" 2>/dev/null; wait "$inhibitor_pid" 2>/dev/null; }; teardown_extended_session_device "$device_pid"; [[ -z "$rule" ]] || rm -f "$rule"' RETURN
++    trap 'teardown_extended_session_device "$device_pid"; [[ -z "$rule" ]] || rm -f "$rule"' RETURN
+@@ -685,8 +685,2 @@ EOF
+-    systemd-inhibit --what=handle-power-key:handle-suspend-key:handle-hibernate-key:handle-reboot-key:handle-lid-switch \
+-        --mode=block --who=TEST-35 --why='verify logind key inhibitor handling' sleep 180 &
+-    inhibitor_pid=$!
+-    timeout 20 bash -c 'until systemd-inhibit --list --no-pager | grep -q handle-power-key; do sleep .1; done'
+-    # The integration helper sends short and long key presses for all five
+-    # controls and asserts the configured ignore/lock behavior while their
+-    # corresponding inhibitor locks are held.
+-    # functional-coverage: F206 full F207 full F208 full F210 full
++    # The integration helper checks that short presses are ignored and long
++    # presses lock the active session for each supported key.

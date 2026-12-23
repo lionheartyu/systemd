@@ -1,0 +1,12 @@
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -1650,7 +1650,6 @@ static void test_seats(uid_t uid, dev_t
+                 free(sessions[i].path);
+         }
+         /* Exercise the Seat.Terminate D-Bus method with a live session too. */
+-        sd_bus_slot_unref(slots[0]);
+         spawn_leader(sessions, pw);
+         assert_se(create_test_session_full(bus, sessions, uid, false, 3, NULL) >= 0);
+         /* functional-coverage: F183 full */

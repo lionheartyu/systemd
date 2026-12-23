@@ -1,0 +1,13 @@
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -1657,8 +1657,6 @@ static void test_seats(uid_t uid, dev_t
+         assert_se(bus_call_method(bus, &seat, "Terminate", NULL, NULL, NULL) >= 0);
+         sessions[0].fifo = safe_close(sessions[0].fifo);
+         wait_session_removed(bus, sessions);
+-        assert_se(waitpid(sessions[0].leader, NULL, 0) == sessions[0].leader);
+-        sessions[0].leader = 0;
+         free(sessions[0].id);
+         free(sessions[0].path);
+         /* Both manager and CLI operations must accept an already empty seat. */

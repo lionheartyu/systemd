@@ -1,0 +1,139 @@
+Description: Cover logind power action authorization and dispatch
+
+Check denied and permitted power requests, action dispatch, and configured delay
+timeouts with test users in the TEST-35 image.
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -782,8 +1022,13 @@ static void test_power(uid_t uid, const
+                 assert_se(now(CLOCK_MONOTONIC) < until);
+                 usleep(100 * USEC_PER_MSEC);
+         }
+-        if (expire)
+-                assert_se(now(CLOCK_MONOTONIC) - before >= 5 * USEC_PER_SEC);
++        if (expire) {
++                usec_t elapsed = now(CLOCK_MONOTONIC) - before;
++                usec_t configured = shutdown ? 5 * USEC_PER_SEC : 2 * USEC_PER_SEC;
++
++                assert_se(elapsed >= configured);
++                assert_se(elapsed <= configured + 3 * USEC_PER_SEC);
++        }
+         wait_count(bus, &signals.finished, 1);
+         if (shutdown)
+                 wait_count(bus, &signals.metadata_finished, 1);
+@@ -791,6 +1036,59 @@ static void test_power(uid_t uid, const
+         log_info("Verified %s target dispatch, prepare signals and delay-%s", method, expire ? "timeout" : "release");
+ }
+ 
++static void call_power_as_user(uid_t uid, gid_t gid, const char *method, bool expect_denied) {
++        pid_t child = fork();
++        int status;
++
++        assert_se(child >= 0);
++        if (child == 0) {
++                _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
++                _cleanup_(sd_bus_error_free) sd_bus_error error = SD_BUS_ERROR_NULL;
++                int r;
++
++                if (setgroups(0, NULL) < 0 || setresgid(gid, gid, gid) < 0 || setresuid(uid, uid, uid) < 0)
++                        _exit(EXIT_FAILURE);
++                if (sd_bus_open_system(&bus) < 0)
++                        _exit(EXIT_FAILURE);
++                const char *signature = streq(method, "PowerOff") || streq(method, "Hibernate") ? "b" : NULL;
++                r = bus_call_method(bus, bus_login_mgr, method, &error, NULL, signature, false);
++                if (expect_denied)
++                        _exit(r < 0 && sd_bus_error_has_name(&error, SD_BUS_ERROR_ACCESS_DENIED) ? EXIT_SUCCESS : EXIT_FAILURE);
++                _exit(r >= 0 ? EXIT_SUCCESS : EXIT_FAILURE);
++        }
++        assert_se(waitpid(child, &status, 0) == child);
++        assert_se(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
++}
++
++static void test_power_authorization(uid_t uid) {
++        _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
++        const struct passwd *pw, *denied;
++        usec_t until;
++
++        assert_se(sd_bus_open_system(&bus) >= 0);
++        assert_se(pw = getpwuid(uid));
++        assert_se(denied = getpwnam("logind-test-user"));
++        check_bool(bus, bus_login_mgr, "PreparingForShutdown", false);
++        assert_se(access("/run/test-35-actions/poweroff", F_OK) < 0 && errno == ENOENT);
++        call_power_as_user(denied->pw_uid, denied->pw_gid, "PowerOff", true);
++        check_bool(bus, bus_login_mgr, "PreparingForShutdown", false);
++        assert_se(access("/run/test-35-actions/poweroff", F_OK) < 0 && errno == ENOENT);
++        if (capability_yes(bus, "CanHibernate")) {
++                call_power_as_user(denied->pw_uid, denied->pw_gid, "Hibernate", true);
++                assert_se(access("/run/test-35-actions/hibernate", F_OK) < 0 && errno == ENOENT);
++        }
++
++        call_power_as_user(uid, pw->pw_gid, "PowerOff", false);
++
++        until = now(CLOCK_MONOTONIC) + TEST_TIMEOUT;
++        while (access("/run/test-35-actions/poweroff", F_OK) < 0) {
++                assert_se(errno == ENOENT);
++                assert_se(now(CLOCK_MONOTONIC) < until);
++                usleep(100 * USEC_PER_MSEC);
++        }
++        log_info("Verified PowerOff denial for logind-test-user and dispatch for logind-bus-test");
++}
++
+ static void wait_active(sd_bus *bus, const TestSession *active, const TestSession *inactive) {
+         BusLocator a = session_locator(active), b = session_locator(inactive);
+         const BusLocator seat = { bus_login_mgr->destination, "/org/freedesktop/login1/seat/seat0", "org.freedesktop.login1.Seat" };
+Index: systemd/test/TEST-35-LOGIN/test.sh
+===================================================================
+--- systemd.orig/test/TEST-35-LOGIN/test.sh
++++ systemd/test/TEST-35-LOGIN/test.sh
+@@ -22,8 +22,8 @@ test_append_files() {
+     image_install /usr/share/dbus-1/system.d/org.freedesktop.PolicyKit1.conf
+     image_install /usr/share/polkit-1/actions/org.freedesktop.login1.policy
+ 
+-    # Keep this authorization limited to the temporary user and the two block
+-    # inhibitor actions exercised by test-logind-integration.
++    # Keep test grants limited to the two block inhibitor actions and power-off
++    # dispatch exercised by the temporary test users.
+     mkdir -p "$root/etc/polkit-1/rules.d"
+     cat >"$root/etc/polkit-1/rules.d/49-systemd-test-login.rules" <<'EOF'
+ polkit.addRule(function(action, subject) {
+@@ -31,6 +31,13 @@ polkit.addRule(function(action, subject)
+         (action.id == "org.freedesktop.login1.inhibit-block-shutdown" ||
+          action.id == "org.freedesktop.login1.inhibit-block-sleep"))
+         return polkit.Result.YES;
++
++    if (subject.user == "logind-bus-test" && action.id == "org.freedesktop.login1.power-off")
++        return polkit.Result.YES;
++
++    if (subject.user == "logind-test-user" &&
++        (action.id == "org.freedesktop.login1.power-off" || action.id == "org.freedesktop.login1.hibernate"))
++        return polkit.Result.NO;
+ });
+ EOF
+ 
+Index: systemd/test/units/testsuite-35-coverage.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35-coverage.sh
++++ systemd/test/units/testsuite-35-coverage.sh
+@@ -265,6 +278,20 @@ EOF
+         done
+     done
+     timeout 45 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration power-timeout "$uid" PowerOff poweroff
++    systemctl stop poweroff.target test-35-action@poweroff.service
++    rm /run/test-35-actions/poweroff
++    echo 'InhibitDelayMaxSec=2s' >>/run/systemd/logind.conf.d/99-integration-coverage.conf
++    logind_test_restart
++    if [[ $(busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanSuspend) == 's "yes"' ]]; then
++        timeout 45 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration power-timeout "$uid" Suspend suspend
++        systemctl stop suspend.target test-35-action@suspend.service
++        rm /run/test-35-actions/suspend
++    else
++        echo 'SKIP: suspend delay timeout is unsupported'
++    fi
++    timeout 45 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration power-authorization "$uid"
++    systemctl stop poweroff.target test-35-action@poweroff.service
++    rm /run/test-35-actions/poweroff
+ }
+ 
+ testcase_extended_seat_switch() {
+

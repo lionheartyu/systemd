@@ -1,3 +1,114 @@
+systemd (255.2-4deepin102) unstable; urgency=medium
+
+  * test-login-cover-null-inputs.patch: Check that seven login enum parsers
+    reject NULL with -EINVAL and that session_id_valid(NULL) is false.
+  * test-35-logind-dbus-lifecycle.patch: Add the TEST-35 integration binary
+    and guest entry point. Exercise real D-Bus session and user creation,
+    properties, signals, idle state, session limits and cleanup.
+  * test-35-logind-inhibitors-and-errors.patch: Hold real inhibitor file
+    descriptors; verify inhibitor listings, aggregate state, limits, invalid
+    requests, exact D-Bus errors and recovery after releasing a lock.
+  * test-35-logind-key-ignore-inhibited-config.patch: Set the key-specific
+    IgnoreInhibited options while testing configured button actions.
+  * test-35-logind-config-and-shutdown-schedule.patch: Check configuration
+    readback, runtime directory quotas, linger cleanup, dry-run shutdown
+    scheduling, timestamps, state files, cancellation and wall settings.
+  * test-35-logind-power-action-dispatch.patch: Use isolated action targets
+    to check D-Bus power dispatch, preparation signals, authorization,
+    block and delay inhibitors, concurrent requests and delay expiry.
+  * test-35-logind-seat-switch-and-controller.patch: Create test VT sessions
+    and check seat activation, controller handoff, device ownership and
+    selected device errors without terminating unrelated sessions.
+  * test-35-logind-loginctl-commands.patch: Add integration checks for
+    loginctl session and user status, lock, unlock and signal commands.
+  * test-35-logind-coverage-runner.patch: Add a scoped TEST-35 runner that
+    collects logind line, function and branch coverage.
+  * test-35-logind-reset-start-limit-before-restart.patch: Clear logind's
+    service start counter before test restarts and bound cleanup calls.
+  * fix-logind-kill-session-leader-by-pidref.patch: Send Session.Kill and
+    KillSession "leader" signals through the recorded leader PID reference;
+    a session scope has no main process for KillUnit to signal.
+  * test-35-logind-kill-error-diagnostic.patch: Print the D-Bus error and
+    return code when the session leader signal assertion fails.
+  * fix-logind-kill-session-capability.patch: Retain CAP_KILL in logind's
+    capability bounding set for direct session leader signalling.
+  * test-35-logind-polkit-test-image.patch: Install polkit in the TEST-35
+    image and authorize the temporary user for the tested block inhibitors.
+  * test-35-logind-manager-properties-coverage.patch: Read and validate
+    Manager properties and power capability query results through D-Bus.
+  * test-35-logind-loginctl-coverage.patch: Check loginctl session, user and
+    seat output against objects created by the integration tests.
+  * test-35-logind-remove-ipc-coverage.patch: Create test-user shared memory
+    and verify cleanup after termination according to RemoveIPC.
+  * test-35-logind-power-authorization-coverage.patch: Exercise allowed and
+    denied power requests and configured inhibitor delay behavior.
+  * test-35-logind-lid-switch-coverage.patch: Verify lid state changes and
+    configured suspend handling in TEST-35, then restore configuration.
+  * test-35-logind-reboot-parameter-coverage.patch: Check firmware setup and
+    boot loader menu setters, properties and runtime marker files.
+  * test-35-logind-session-device-coverage.patch: Exercise TakeDevice,
+    PauseDeviceComplete, ReleaseDevice, resume signals, LED brightness and
+    synthetic key events in the test seat.
+  * test-35-logind-object-properties-and-user-methods.patch: Check GetAll,
+    Manager object lists and signals, plus session, user and seat properties
+    and methods against live test objects.
+  * fix-test-35-logind-flush-devices-argument.patch: Pass the required bool
+    argument to the Manager.FlushDevices D-Bus call in TEST-35.
+  * test-35-logind-regression-testcases.patch: Add regression cases for boot
+    loader entries, a failed immediate action with a pending shutdown,
+    stale User.Display and explicit empty KillExcludeUsers.
+  * test-35-logind-regression-assertions.patch: Compare the complete pending
+    shutdown tuple, test persisted closing-session Display state, and check
+    the default and explicitly empty KillExcludeUsers results.
+  * fix-logind-boot-loader-entry-path.patch: Write the selected non-EFI boot
+    loader entry to the runtime path read by the boot loader handoff.
+  * fix-logind-boot-loader-entries-property.patch: Return an empty
+    BootLoaderEntries list for unsupported layouts without failing Manager
+    property enumeration.
+  * fix-logind-preserve-scheduled-shutdown.patch: Keep an existing scheduled
+    shutdown when a separate immediate power action fails.
+  * fix-logind-clear-stale-user-display.patch: Exclude stopping sessions
+    from display selection, clear stale User.Display and emit its change.
+  * fix-logind-empty-kill-exclude-users.patch: Preserve the distinction
+    between an unset KillExcludeUsers option and an explicit empty list in
+    parsing and D-Bus property readback.
+  * test-35-logind-functional-assertions.patch: Add targeted assertions for
+    session lookup, idle timestamps, seat state, release delay, boot entries
+    and FlushDevices; adjust configuration checks used by the mapping.
+  * test-35-logind-functional-coverage-markers.patch: Annotate TEST-35 test
+    locations with F001-F285 coverage IDs for the separate counting script;
+    these markers are not proof that every listed behavior ran successfully.
+  * test-35-logind-bool-assertion-diagnostic.patch: Print the property path,
+    expected value and actual value before a boolean assertion fails.
+  * test-35-logind-idle-hint-aggregation.patch: Mark both test sessions idle
+    before checking the user's and Manager's aggregate IdleHint state.
+  * test-35-logind-release-session-leader-cleanup.patch: Poll for released
+    session removal, then terminate and reap its still-running test leader.
+  * test-35-logind-power-authorization-dispatch.patch: Connect the power
+    authorization case to the integration binary's command dispatcher.
+  * test-35-logind-remove-ipc-dispatch.patch: Connect the RemoveIPC case to
+    the integration binary and parse its expected configuration argument.
+  * test-35-logind-seat-inhibitor-query.patch: Query active key inhibitors
+    with systemd-inhibit, which is available in the test image.
+  * test-35-logind-seat-status-tty-assertion.patch: Read the TTY property
+    using loginctl show-session instead of seat-status table output.
+  * test-35-logind-seat-button-events-without-inhibitor.patch: Remove the
+    key inhibitor from button tests and check the configured short-press
+    ignore and long-press lock behavior directly.
+  * test-35-logind-seat-terminate-reap-once.patch: Avoid waiting a second
+    time for the test leader after Seat.Terminate.
+  * test-35-logind-seat-avoid-double-unref.patch: Avoid unrefing the same
+    D-Bus signal slot twice when the seat test creates another session.
+  * test-35-logind-capability-assertion-diagnostic.patch: Print the D-Bus
+    error when a power capability query fails.
+  * test-35-logind-skip-sleep-capability-on-readonly-sysfs.patch: Skip sleep
+    capability result checks when read-only /sys/power prevents the query.
+  * test-35-logind-reboot-parameter-container.patch: Expect
+    SetRebootParameter to be unsupported inside containers while retaining
+    the setter and readback checks on non-container systems.
+
+ -- dongshengyuan <dongshengyuan@uniontech.com>  Fri, 25 Dec 2026 14:32:27 +0800
+
 systemd (255.2-4deepin101) unstable; urgency=medium
 
   * Integrate backport PRs #524-#560 (35 PRs, #536 excluded as

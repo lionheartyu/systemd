@@ -1,0 +1,21 @@
+Description: Allow logind to signal session leaders directly
+ The leader form of Session.Kill uses the session's recorded PID reference.
+ Keep CAP_KILL in logind's capability bounding set so that this intended
+ operation is not rejected by the kernel.
+Author: dongshengyuan <dongshengyuan@uniontech.com>
+Forwarded: no
+Last-Update: 2026-12-21
+---
+Index: systemd/units/systemd-logind.service.in
+===================================================================
+--- systemd.orig/units/systemd-logind.service.in
++++ systemd/units/systemd-logind.service.in
+@@ -23,7 +23,7 @@ After=dbus.socket
+ 
+ [Service]
+ BusName=org.freedesktop.login1
+-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_MAC_ADMIN CAP_AUDIT_CONTROL CAP_CHOWN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_TTY_CONFIG CAP_LINUX_IMMUTABLE
++CapabilityBoundingSet=CAP_KILL CAP_SYS_ADMIN CAP_MAC_ADMIN CAP_AUDIT_CONTROL CAP_CHOWN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_TTY_CONFIG CAP_LINUX_IMMUTABLE
+ DeviceAllow=block-* r
+ DeviceAllow=char-/dev/console rw
+ DeviceAllow=char-drm rw
