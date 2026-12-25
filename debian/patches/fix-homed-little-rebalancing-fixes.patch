@@ -1,0 +1,170 @@
+From 27525c760bf2a5231abc7527b9ccea0f0b823517 Mon Sep 17 00:00:00 2001
+From: Yu Watanabe <watanabe.yu+github@gmail.com>
+Date: Sun, 22 Nov 2026 01:03:51 +0900
+Subject: [PATCH] homed: little rebalancing fixes (#44839)
+
+Each commit fixes an issue regarding homed rebalancing
+
+- manager_rebalance_calculate() asserted that each home's free space is
+at most free_sum, but free_sum is reduced by the space handed out to the
+previous homes, so with two active LUKS homes (e.g. 1G free on /home, 3G
+free in the first home, 5G in the second, equal weights) the assertion
+fails and homed aborts. Drop it, nothing relies on it.
+- home_resize() turns rebalancing off when a size is set explicitly, but
+rebalancing itself goes through home_resize(), and since 5ec87d577f the
+resulting record is saved, so rebalancing turned itself off for a home
+after its first automatic resize. Pass whether the resize is automatic
+and only turn rebalancing off for sizes requested by the user. Homes
+already affected need homectl update --rebalance-weight= to turn it back
+on.
+- Rebalance() callers always got a success reply, even when the run
+failed (statfs() of /home failing, OOM, scheduling errors). Reply with
+the error instead. Resize failures of individual homes are still only
+logged, as before.
+- When rebalancing gets turned off, e.g. because the only home with
+rebalancing enabled was deactivated during a run, the calls queued for
+the next run were never answered. Reply to them too, with
+RebalanceNotNeeded if no home needs rebalancing anymore, like
+Rebalance() itself does.
+- If a run couldn't start because a home was busy, the Rebalance() calls
+already moved to the pending set were dropped without a reply on the
+next attempt, and callers hung until their D-Bus timeout. Move them back
+to the queue.
+- Rebalance() calls made while a run was in progress waited for the next
+regular run, 1-15 minutes later, longer than homectl's 2 minute timeout.
+Start a new run right away if calls were queued.
+- manager_free() didn't free the two sets of pending Rebalance() calls
+and the bus messages they reference.
+
+diff --git a/src/home/homed-home.c b/src/home/homed-home.c
+--- a/src/home/homed-home.c
++++ b/src/home/homed-home.c
+@@ -1758,10 +1758,13 @@ int home_resize(Home *h,
+                 if (r < 0)
+                         return r;
+ 
+-                /* If user picked an explicit size, then turn off rebalancing, so that we don't undo what user chose */
+-                r = user_record_set_rebalance_weight(c, REBALANCE_WEIGHT_OFF);
+-                if (r < 0)
+-                        return r;
++                /* If user picked an explicit size, then turn off rebalancing, so that we don't undo what
++                 * user chose. Don't do that if the size was picked by rebalancing itself. */
++                if (!automatic) {
++                        r = user_record_set_rebalance_weight(c, REBALANCE_WEIGHT_OFF);
++                        if (r < 0)
++                                return r;
++                }
+ 
+                 r = user_record_update_last_changed(c, false);
+                 if (r == -ECHRNG)
+diff --git a/src/home/homed-manager.c b/src/home/homed-manager.c
+--- a/src/home/homed-manager.c
++++ b/src/home/homed-manager.c
+@@ -278,6 +278,8 @@ Manager* manager_free(Manager *m) {
+         m->deferred_gc_event_source = sd_event_source_unref(m->deferred_gc_event_source);
+         m->deferred_auto_login_event_source = sd_event_source_unref(m->deferred_auto_login_event_source);
+         m->rebalance_event_source = sd_event_source_unref(m->rebalance_event_source);
++        m->rebalance_pending_method_calls = set_free(m->rebalance_pending_method_calls);
++        m->rebalance_queued_method_calls = set_free(m->rebalance_queued_method_calls);
+ 
+         m->event = sd_event_unref(m->event);
+ 
+@@ -1909,7 +1911,6 @@ static int manager_rebalance_calculate(M
+ 
+                 h = array[i];
+ 
+-                assert(h->rebalance_free <= free_sum);
+                 assert(h->rebalance_usage <= usage_sum);
+                 assert(h->rebalance_weight <= weight_sum);
+ 
+@@ -2000,19 +2001,19 @@ static int manager_rebalance_apply(Manag
+         return c;
+ }
+ 
+-static void manager_rebalance_reply_messages(Manager *m) {
++static void manager_rebalance_reply_messages(Set *method_calls, int result, const sd_bus_error *error) {
+         int r;
+ 
+-        assert(m);
+-
+         for (;;) {
+-                _cleanup_(sd_bus_message_unrefp) sd_bus_message *msg =
+-                        set_steal_first(m->rebalance_pending_method_calls);
++                _cleanup_(sd_bus_message_unrefp) sd_bus_message *msg = set_steal_first(method_calls);
+ 
+                 if (!msg)
+                         break;
+ 
+-                r = sd_bus_reply_method_return(msg, NULL);
++                if (result < 0)
++                        r = sd_bus_reply_method_errno(msg, result, error);
++                else
++                        r = sd_bus_reply_method_return(msg, NULL);
+                 if (r < 0)
+                         log_debug_errno(r, "Failed to reply to rebalance method call, ignoring: %m");
+         }
+@@ -2074,6 +2075,13 @@ static int manager_rebalance_now(Manager
+                          * tells us what to do next. */
+                         log_debug("Can't enter phase, busy.");
+                         m->rebalance_state = busy_state;
++
++                        /* If we didn't manage to start the cycle, move the method calls back into the queue,
++                         * so that they are processed (and replied to) by the next attempt. */
++                        if (busy_state == REBALANCE_PENDING)
++                                SWAP_TWO(m->rebalance_pending_method_calls,
++                                         m->rebalance_queued_method_calls);
++
+                         return r;
+                 }
+                 if (r < 0)
+@@ -2093,10 +2101,12 @@ static int manager_rebalance_now(Manager
+         return 0;
+ 
+ finish:
+-        /* Reset state and schedule next rebalance */
++        /* Reset state and schedule next rebalance. If method calls got queued while we were running, they
++         * want a new cycle, hence schedule that right-away. */
+         m->rebalance_state = REBALANCE_IDLE;
+-        manager_rebalance_reply_messages(m);
+-        (void) manager_schedule_rebalance(m, /* immediately= */ false);
++        manager_rebalance_reply_messages(m->rebalance_pending_method_calls, r, /* error= */ NULL);
++        (void) manager_schedule_rebalance(m,
++                                          /* immediately= */ !set_isempty(m->rebalance_queued_method_calls));
+         return r;
+ }
+ 
+@@ -2202,7 +2212,19 @@ int manager_schedule_rebalance(Manager *
+ turn_off:
+         m->rebalance_event_source = sd_event_source_disable_unref(m->rebalance_event_source);
+         m->rebalance_state = REBALANCE_OFF;
+-        manager_rebalance_reply_messages(m);
++        manager_rebalance_reply_messages(m->rebalance_pending_method_calls, r, /* error= */ NULL);
++
++        /* No further run will pick up the queued calls, hence reply to them too. If no rebalancing is needed
++         * anymore, tell them so, the same way method_rebalance() does. */
++        if (r == 0)
++                manager_rebalance_reply_messages(
++                                m->rebalance_queued_method_calls,
++                                -EALREADY,
++                                &SD_BUS_ERROR_MAKE_CONST(BUS_ERROR_REBALANCE_NOT_NEEDED,
++                                                         "No home directories need rebalancing."));
++        else
++                manager_rebalance_reply_messages(m->rebalance_queued_method_calls, r, /* error= */ NULL);
++
+         return r;
+ }
+ 
+diff --git a/test/units/testsuite-46.sh b/test/units/testsuite-46.sh
+--- a/test/units/testsuite-46.sh
++++ b/test/units/testsuite-46.sh
+@@ -150,6 +150,10 @@ if ! systemd-detect-virt -cq ; then
+     homectl rebalance
+     inspect test-user
+     inspect test-user2
++
++    # Resizing for rebalancing must not turn rebalancing off
++    homectl inspect test-user | grep -F 'Rebalance: weight 25' >/dev/null
++    homectl inspect test-user2 | grep -F 'Rebalance: weight 100' >/dev/null
+ fi
+ 
+ PASSWORD=xEhErW0ndafV4s homectl with test-user -- test ! -f /home/test-user/xyz

@@ -1,0 +1,146 @@
+From 7061e6f3cbd9c96a0f7b837f9fa9744ac377eb7c Mon Sep 17 00:00:00 2001
+From: Yu Watanabe <watanabe.yu+github@gmail.com>
+Date: Fri, 26 Jun 2026 01:08:10 +0900
+Subject: [PATCH] journal-authenticate: merge several functions into
+ journal_file_maybe_append_tag()
+
+
+Index: b/src/libsystemd/sd-journal/journal-authenticate.c
+===================================================================
+--- a/src/libsystemd/sd-journal/journal-authenticate.c
++++ b/src/libsystemd/sd-journal/journal-authenticate.c
+@@ -103,29 +103,7 @@
+         return 0;
+ }
+ 
+-static int journal_file_get_epoch(JournalFile *f, uint64_t realtime, uint64_t *epoch) {
+-        uint64_t t;
+-
+-        assert(f);
+-        assert(epoch);
+-        assert(JOURNAL_HEADER_SEALED(f->header));
+-
+-        if (f->fss_start_usec == 0 || f->fss_interval_usec == 0)
+-                return -EOPNOTSUPP;
+-
+-        if (realtime < f->fss_start_usec)
+-                return -ESTALE;
+-
+-        t = realtime - f->fss_start_usec;
+-        t = t / f->fss_interval_usec;
+-
+-        *epoch = t;
+-
+-        return 0;
+-}
+-
+-static int journal_file_fsprg_need_evolve(JournalFile *f, uint64_t realtime) {
+-        uint64_t goal, epoch;
++int journal_file_maybe_append_tag(JournalFile *f, uint64_t realtime) {
+         int r;
+ 
+         assert(f);
+@@ -133,47 +111,24 @@
+         if (!JOURNAL_HEADER_SEALED(f->header))
+                 return 0;
+ 
+-        r = journal_file_get_epoch(f, realtime, &goal);
+-        if (r < 0)
+-                return r;
+-
+-        epoch = FSPRG_GetEpoch(f->fsprg_state);
+-        if (epoch > goal)
+-                return -ESTALE;
++        assert(f->fss_start_usec > 0);
++        assert(f->fss_interval_usec > 0);
+ 
+-        return epoch != goal;
+-}
+-
+-int journal_file_fsprg_evolve(JournalFile *f, uint64_t realtime) {
+-        uint64_t goal, epoch;
+-        int r;
+-
+-        assert(f);
+-
+-        if (!JOURNAL_HEADER_SEALED(f->header))
+-                return 0;
++        if (realtime <= 0)
++                realtime = now(CLOCK_REALTIME);
+ 
+-        r = journal_file_get_epoch(f, realtime, &goal);
+-        if (r < 0)
+-                return r;
+-
+-        epoch = FSPRG_GetEpoch(f->fsprg_state);
+-        if (epoch < goal)
+-                log_debug("Evolving FSPRG key from epoch %"PRIu64" to %"PRIu64".", epoch, goal);
++        uint64_t goal = usec_sub_unsigned(realtime, f->fss_start_usec) / f->fss_interval_usec;
+ 
+         for (;;) {
+-                if (epoch > goal)
+-                        return -ESTALE;
+-                if (epoch == goal)
++                uint64_t epoch = FSPRG_GetEpoch(f->fsprg_state);
++                if (epoch >= goal)
+                         return 0;
+ 
++                r = journal_file_append_tag(f);
++                if (r < 0)
++                        return r;
++
+                 FSPRG_Evolve(f->fsprg_state);
+-                epoch = FSPRG_GetEpoch(f->fsprg_state);
+-                if (epoch < goal) {
+-                        r = journal_file_append_tag(f);
+-                        if (r < 0)
+-                                return r;
+-                }
+         }
+ }
+ 
+@@ -214,32 +169,6 @@
+ 
+         return 0;
+ }
+-
+-int journal_file_maybe_append_tag(JournalFile *f, uint64_t realtime) {
+-        int r;
+-
+-        assert(f);
+-
+-        if (!JOURNAL_HEADER_SEALED(f->header))
+-                return 0;
+-
+-        if (realtime <= 0)
+-                realtime = now(CLOCK_REALTIME);
+-
+-        r = journal_file_fsprg_need_evolve(f, realtime);
+-        if (r <= 0)
+-                return 0;
+-
+-        r = journal_file_append_tag(f);
+-        if (r < 0)
+-                return r;
+-
+-        r = journal_file_fsprg_evolve(f, realtime);
+-        if (r < 0)
+-                return r;
+-
+-        return 0;
+-}
+ 
+ int journal_file_hmac_put_object(JournalFile *f, ObjectType type, Object *o, uint64_t p) {
+         int r;
+Index: b/src/libsystemd/sd-journal/journal-authenticate.h
+===================================================================
+--- a/src/libsystemd/sd-journal/journal-authenticate.h
++++ b/src/libsystemd/sd-journal/journal-authenticate.h
+@@ -17,7 +17,6 @@
+ int journal_file_fss_load(JournalFile *f);
+ int journal_file_parse_verification_key(JournalFile *f, const char *key);
+ 
+-int journal_file_fsprg_evolve(JournalFile *f, uint64_t realtime);
+ int journal_file_fsprg_seek(JournalFile *f, uint64_t epoch);
+ 
+ bool journal_file_next_evolve_usec(JournalFile *f, usec_t *u);

@@ -1,0 +1,411 @@
+From e20cb47f029be94ea01678d03094ab27559a9651 Mon Sep 17 00:00:00 2001
+From: Lennart Poettering <lennart@poettering.net>
+Date: Thu, 17 Dec 2026 09:57:09 +0100
+Subject: [PATCH] nspawn: use chase() for implemenation of PivotRoot= (#45474)
+
+Let's harden this against symlink use in the images.
+
+Index: repo/src/nspawn/nspawn-mount.c
+===================================================================
+--- repo.orig/src/nspawn/nspawn-mount.c
++++ repo/src/nspawn/nspawn-mount.c
+@@ -10,6 +10,7 @@
+ #include "format-util.h"
+ #include "fs-util.h"
+ #include "label-util.h"
++#include "missing_syscall.h"
+ #include "mkdir-label.h"
+ #include "mount-util.h"
+ #include "mountpoint-util.h"
+@@ -1267,10 +1268,10 @@ int pivot_root_parse(char **pivot_root_n
+ }
+ 
+ int setup_pivot_root(const char *directory, const char *pivot_root_new, const char *pivot_root_old) {
+-        _cleanup_free_ char *directory_pivot_root_new = NULL;
+-        _cleanup_free_ char *pivot_tmp_pivot_root_old = NULL;
++        _cleanup_close_ int new_fd = -EBADF, tree_fd = -EBADF;
+         char pivot_tmp[] = "/tmp/nspawn-pivot-XXXXXX";
+         bool remove_pivot_tmp = false;
++        struct stat st;
+         int r;
+ 
+         assert(directory);
+@@ -1296,56 +1297,90 @@ int setup_pivot_root(const char *directo
+          *  - directory = /tmp/nspawn-root-123456
+          *  - pivot_root_new = /ostree/deploy/os/deploy/123abc
+          *  - pivot_root_old = /sysroot
+-         *  - directory_pivot_root_new =
+-         *       /tmp/nspawn-root-123456/ostree/deploy/os/deploy/123abc
+          *  - pivot_tmp = /tmp/nspawn-pivot-123456
+-         *  - pivot_tmp_pivot_root_old = /tmp/nspawn-pivot-123456/sysroot
++         *
++         * Both pivot_root_new and pivot_root_old are resolved within the container tree (the former
++         * relative to directory, the latter relative to the new root), so that symlinks in the image
++         * cannot redirect them to anywhere outside of it.
+          *
+          * Requires all file systems at directory and below to be mounted
+          * MS_PRIVATE or MS_SLAVE so they can be moved.
+          */
+-        directory_pivot_root_new = path_join(directory, pivot_root_new);
+-        if (!directory_pivot_root_new)
+-                return log_oom();
+ 
+-        /* Remount directory_pivot_root_new to make it movable. */
+-        r = mount_nofollow_verbose(LOG_ERR, directory_pivot_root_new, directory_pivot_root_new, NULL, MS_BIND, NULL);
++        r = chase(pivot_root_new, directory, CHASE_PREFIX_ROOT, /* ret_path= */ NULL, &new_fd);
+         if (r < 0)
+-                goto done;
++                return log_error_errno(r, "Failed to resolve '%s' below '%s': %m", pivot_root_new, directory);
++
++        if (fstat(new_fd, &st) < 0)
++                return log_error_errno(errno, "Failed to stat '%s' below '%s': %m", pivot_root_new, directory);
++        if (!S_ISDIR(st.st_mode))
++                return log_error_errno(SYNTHETIC_ERRNO(ENOTDIR),
++                                       "Failed to resolve '%s' below '%s': not a directory, refusing.",
++                                       pivot_root_new, directory);
++
++        /* Clone the new root into a detached mount, so that we can move it around. */
++        tree_fd = open_tree(new_fd, "", OPEN_TREE_CLONE|OPEN_TREE_CLOEXEC|AT_EMPTY_PATH);
++        if (tree_fd < 0)
++                return log_error_errno(errno, "Failed to clone '%s' below '%s': %m", pivot_root_new, directory);
++
++        new_fd = safe_close(new_fd);
+ 
+         if (pivot_root_old) {
+-                if (!mkdtemp(pivot_tmp)) {
+-                        r = log_error_errno(errno, "Failed to create temporary directory: %m");
+-                        goto done;
+-                }
++                _cleanup_close_ int old_fd = -EBADF;
++                struct stat st_new;
++
++                /* Resolve the old root within the detached clone before attaching it anywhere, so that
++                 * nothing is left mounted if this fails. As chaseat() of this version has no separate
++                 * root fd, CHASE_AT_RESOLVE_IN_ROOT is used to keep symlinks inside the new root. */
++                r = chaseat(tree_fd, pivot_root_old, CHASE_AT_RESOLVE_IN_ROOT, /* ret_path= */ NULL, &old_fd);
++                if (r < 0)
++                        return log_error_errno(r, "Failed to resolve '%s' below '%s': %m", pivot_root_old, pivot_root_new);
++
++                if (fstat(old_fd, &st) < 0)
++                        return log_error_errno(errno, "Failed to stat '%s' below '%s': %m", pivot_root_old, pivot_root_new);
++                if (!S_ISDIR(st.st_mode))
++                        return log_error_errno(SYNTHETIC_ERRNO(ENOTDIR),
++                                               "Failed to resolve '%s' below '%s': not a directory, refusing.",
++                                               pivot_root_old, pivot_root_new);
++
++                if (fstat(tree_fd, &st_new) < 0)
++                        return log_error_errno(errno, "Failed to stat '%s' below '%s': %m", pivot_root_new, directory);
++                if (stat_inode_same(&st, &st_new))
++                        return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
++                                               "Old root directory '%s' resolves to the new root directory '%s', refusing.",
++                                               pivot_root_old, pivot_root_new);
++
++                if (!mkdtemp(pivot_tmp))
++                        return log_error_errno(errno, "Failed to create temporary directory: %m");
+ 
+                 remove_pivot_tmp = true;
+-                pivot_tmp_pivot_root_old = path_join(pivot_tmp, pivot_root_old);
+-                if (!pivot_tmp_pivot_root_old) {
+-                        r = log_oom();
++
++                if (move_mount(tree_fd, "", AT_FDCWD, pivot_tmp, MOVE_MOUNT_F_EMPTY_PATH) < 0) {
++                        r = log_error_errno(errno, "Failed to mount '%s' to '%s': %m", pivot_root_new, pivot_tmp);
+                         goto done;
+                 }
+ 
+-                r = mount_nofollow_verbose(LOG_ERR, directory_pivot_root_new, pivot_tmp, NULL, MS_MOVE, NULL);
+-                if (r < 0)
+-                        goto done;
++                tree_fd = safe_close(tree_fd);
+ 
+-                r = mount_nofollow_verbose(LOG_ERR, directory, pivot_tmp_pivot_root_old, NULL, MS_MOVE, NULL);
+-                if (r < 0)
++                if (move_mount(AT_FDCWD, directory, old_fd, "", MOVE_MOUNT_T_EMPTY_PATH) < 0) {
++                        r = log_error_errno(errno, "Failed to move '%s' to '%s' below '%s': %m",
++                                            directory, pivot_root_old, pivot_root_new);
+                         goto done;
++                }
+ 
+                 r = mount_nofollow_verbose(LOG_ERR, pivot_tmp, directory, NULL, MS_MOVE, NULL);
+                 if (r < 0)
+                         goto done;
+-        } else {
+-                r = mount_nofollow_verbose(LOG_ERR, directory_pivot_root_new, directory, NULL, MS_MOVE, NULL);
+-                if (r < 0)
+-                        goto done;
+-        }
++        } else if (move_mount(tree_fd, "", AT_FDCWD, directory, MOVE_MOUNT_F_EMPTY_PATH) < 0)
++                return log_error_errno(errno, "Failed to mount '%s' to '%s': %m", pivot_root_new, directory);
++
++        r = 0;
+ 
+ done:
+-        if (remove_pivot_tmp)
++        if (remove_pivot_tmp) {
++                (void) umount2(pivot_tmp, MNT_DETACH);
+                 (void) rmdir(pivot_tmp);
++        }
+ 
+         return r;
+ }
+Index: repo/src/nspawn/nspawn.c
+===================================================================
+--- repo.orig/src/nspawn/nspawn.c
++++ repo/src/nspawn/nspawn.c
+@@ -89,6 +89,7 @@
+ #include "pager.h"
+ #include "parse-argument.h"
+ #include "parse-util.h"
++#include "path-util.h"
+ #include "pretty-print.h"
+ #include "process-util.h"
+ #include "ptyfwd.h"
+@@ -4693,6 +4694,80 @@ static int load_oci_bundle(void) {
+         return merge_settings(settings, arg_oci_bundle);
+ }
+ 
++static int fd_is_os_tree(int fd) {
++        int r;
++
++        assert(fd >= 0);
++
++        /* Checks whether the directory the specified fd refers to looks like an OS root directory, i.e.
++         * contains an os-release file. */
++        r = open_os_release_at(fd, /* ret_path= */ NULL, /* ret_fd= */ NULL);
++        if (r == -ENOENT)
++                return 0;
++        if (r < 0)
++                return r;
++
++        return 1;
++}
++
++static int verify_directory_os_tree(const char *root) {
++        _cleanup_free_ char *shown = NULL;
++        _cleanup_close_ int fd = -EBADF;
++        struct stat st;
++        int r;
++
++        assert(root);
++        assert(arg_directory);
++
++        shown = path_join(arg_directory, arg_pivot_root_new);
++        if (!shown)
++                return log_oom();
++
++        /* Resolve the pivot root directory within the container tree, so that symlinks in the image
++         * cannot make us look at anything outside of it. */
++        r = chase(empty_to_root(arg_pivot_root_new), root, CHASE_PREFIX_ROOT, /* ret_path= */ NULL, &fd);
++        if (r < 0)
++                return log_error_errno(r, "Failed to open directory %s: %m", shown);
++
++        if (fstat(fd, &st) < 0)
++                return log_error_errno(errno, "Failed to open directory %s: %m", shown);
++        if (!S_ISDIR(st.st_mode))
++                return log_error_errno(SYNTHETIC_ERRNO(ENOTDIR), "Failed to open directory %s: %m", shown);
++
++        if (arg_start_mode == START_BOOT) {
++                int check_os_release;
++
++                check_os_release = getenv_bool("SYSTEMD_NSPAWN_CHECK_OS_RELEASE");
++                if (check_os_release < 0 && check_os_release != -ENXIO)
++                        return log_error_errno(check_os_release, "Failed to parse $SYSTEMD_NSPAWN_CHECK_OS_RELEASE: %m");
++
++                r = fd_is_os_tree(fd);
++                if (r < 0)
++                        return log_error_errno(r, "Unable to determine if %s looks like an OS root directory: %m", shown);
++                if (r == 0 && check_os_release == 0)
++                        log_debug("Directory %s is missing an os-release file, continuing anyway.", shown);
++                else if (r <= 0)
++                        return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
++                                               "Directory %s doesn't look like an OS root directory (os-release file is missing). Refusing.", shown);
++        } else {
++                _cleanup_close_ int usr_fd = -EBADF;
++
++                r = chaseat(fd, "usr", CHASE_AT_RESOLVE_IN_ROOT, /* ret_path= */ NULL, &usr_fd);
++                if (IN_SET(r, -ENOENT, -ENOTDIR))
++                        return log_error_errno(r, "Directory %s doesn't look like it has an OS tree (/usr/ directory is missing). Refusing.", shown);
++                if (r < 0)
++                        return log_error_errno(r, "Unable to determine if %s looks like it has an OS tree (i.e. whether /usr/ exists): %m", shown);
++
++                if (fstat(usr_fd, &st) < 0)
++                        return log_error_errno(errno, "Unable to determine if %s looks like it has an OS tree (i.e. whether /usr/ exists): %m", shown);
++                if (!S_ISDIR(st.st_mode))
++                        return log_error_errno(SYNTHETIC_ERRNO(ENOTDIR),
++                                               "Directory %s doesn't look like it has an OS tree (/usr/ directory is missing). Refusing.", shown);
++        }
++
++        return 0;
++}
++
+ static int run_container(
+                DissectedImage *dissected_image,
+                FDSet *fds,
+@@ -5592,54 +5667,9 @@ static int run(int argc, char *argv[]) {
+                         }
+                 }
+ 
+-                if (arg_start_mode == START_BOOT) {
+-                        _cleanup_free_ char *b = NULL;
+-                        const char *p;
+-                        int check_os_release, is_os_tree;
+-
+-                        if (arg_pivot_root_new) {
+-                                b = path_join(arg_directory, arg_pivot_root_new);
+-                                if (!b) {
+-                                        r = log_oom();
+-                                        goto finish;
+-                                }
+-
+-                                p = b;
+-                        } else
+-                                p = arg_directory;
+-
+-                        check_os_release = getenv_bool("SYSTEMD_NSPAWN_CHECK_OS_RELEASE");
+-                        if (check_os_release < 0 && check_os_release != -ENXIO) {
+-                                r = log_error_errno(check_os_release, "Failed to parse $SYSTEMD_NSPAWN_CHECK_OS_RELEASE: %m");
+-                                goto finish;
+-                        }
+-
+-                        is_os_tree = path_is_os_tree(p);
+-                        if (is_os_tree == 0 && check_os_release == 0)
+-                                log_debug("Directory %s is missing an os-release file, continuing anyway.", p);
+-                        else if (is_os_tree <= 0) {
+-                                r = log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+-                                                    "Directory %s doesn't look like an OS root directory (os-release file is missing). Refusing.", p);
+-                                goto finish;
+-                        }
+-                } else {
+-                        _cleanup_free_ char *p = NULL;
+-
+-                        if (arg_pivot_root_new)
+-                                p = path_join(arg_directory, arg_pivot_root_new, "/usr/");
+-                        else
+-                                p = path_join(arg_directory, "/usr/");
+-                        if (!p) {
+-                                r = log_oom();
+-                                goto finish;
+-                        }
+-
+-                        if (laccess(p, F_OK) < 0) {
+-                                r = log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+-                                                    "Directory %s doesn't look like it has an OS tree (/usr/ directory is missing). Refusing.", arg_directory);
+-                                goto finish;
+-                        }
+-                }
++                r = verify_directory_os_tree(arg_directory);
++                if (r < 0)
++                        goto finish;
+ 
+         } else {
+                 DissectImageFlags dissect_image_flags =
+
+Index: repo/test/units/testsuite-13.nspawn.sh
+===================================================================
+--- repo.orig/test/units/testsuite-13.nspawn.sh
++++ repo/test/units/testsuite-13.nspawn.sh
+@@ -871,6 +871,104 @@
+     rm -fr "$root" "$base"
+ }
+ 
++testcase_pivot_root() {
++    local root out
++
++    root="$(mktemp -d /var/lib/machines/testsuite-13.pivot-root.XXX)"
++    create_dummy_container "$root"
++    create_dummy_container "$root/sub"
++    touch "$root/outer-marker" "$root/sub/inner-marker"
++    mkdir -p "$root/sub/oldroot" "$root/sub/old"
++
++    systemd-nspawn --register=no \
++                   --directory="$root" \
++                   --pivot-root=/sub \
++                   bash -xec 'test -e /inner-marker; test ! -e /outer-marker'
++    systemd-nspawn --register=no \
++                   --directory="$root" \
++                   --pivot-root=/sub:/oldroot \
++                   bash -xec 'test -e /inner-marker; test -e /oldroot/outer-marker'
++
++    # Symlinks in the paths must be resolved within the container tree, and never escape it
++    ln -s / "$root/escape"
++    ln -s / "$root/sub/oldlink"
++    systemd-nspawn --register=no \
++                   --directory="$root" \
++                   --pivot-root=/escape/sub \
++                   bash -xec 'test -e /inner-marker; test ! -e /outer-marker'
++    systemd-nspawn --register=no \
++                   --directory="$root" \
++                   --pivot-root=/escape/sub:/oldlink/old \
++                   bash -xec 'test -e /inner-marker; test -e /old/outer-marker'
++    # Same for relative symlinks that try to climb out via ".."
++    ln -s ../../.. "$root/up"
++    ln -s .. "$root/sub/uplink"
++    systemd-nspawn --register=no \
++                   --directory="$root" \
++                   --pivot-root=/up/sub:/uplink/old \
++                   bash -xec 'test -e /inner-marker; test -e /old/outer-marker'
++
++    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/nonexistent true 2>&1)"; then
++        echo "$out"
++        exit 1
++    fi
++    assert_in "Failed to open directory .*/nonexistent" "$out"
++    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/sub:/nonexistent true 2>&1)"; then
++        echo "$out"
++        exit 1
++    fi
++    assert_in "Failed to resolve '/nonexistent' below '/sub'" "$out"
++    # Both must be directories
++    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/outer-marker true 2>&1)"; then
++        echo "$out"
++        exit 1
++    fi
++    assert_in "Failed to open directory .*/outer-marker" "$out"
++    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/sub:/inner-marker true 2>&1)"; then
++        echo "$out"
++        exit 1
++    fi
++    assert_in "Failed to resolve '/inner-marker' below '/sub'" "$out"
++    # The old root must not be the new root itself
++    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/sub:/ true 2>&1)"; then
++        echo "$out"
++        exit 1
++    fi
++    assert_in "resolves to the new root directory" "$out"
++    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/sub:/oldlink true 2>&1)"; then
++        echo "$out"
++        exit 1
++    fi
++    assert_in "resolves to the new root directory" "$out"
++    # None of the pivots above, successful or refused, may leave the temporary directory behind. Note
++    # that the refusals all happen before it is created, so this does not cover cleanup after a failure
++    # once the new root is mounted there, which cannot easily be triggered from here.
++    (! ls -d /tmp/nspawn-pivot-* 2>/dev/null)
++
++    # The /usr/ check in non-boot mode must look at the new root too
++    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/sub/oldroot true 2>&1)"; then
++        echo "$out"
++        exit 1
++    fi
++    assert_in "Directory .*/sub/oldroot doesn't look like it has an OS tree" "$out"
++
++    # The OS tree check in --boot mode must look at the new root within the container tree too
++    mkdir -p "$root/noos/usr"
++    ln -s "$root/sub" "$root/hostlink"
++    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/noos --boot 2>&1)"; then
++        echo "$out"
++        exit 1
++    fi
++    assert_in "os-release file is missing" "$out"
++    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/hostlink --boot 2>&1)"; then
++        echo "$out"
++        exit 1
++    fi
++    assert_in "Failed to open directory .*/hostlink" "$out"
++
++    rm -fr "$root"
++}
++
+ run_testcases
+ 
+ for api_vfs_writable in yes no network; do

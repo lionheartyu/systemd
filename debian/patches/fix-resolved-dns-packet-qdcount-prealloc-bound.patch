@@ -1,0 +1,67 @@
+From 89e5d230c27ddef2cdc74c9e36c5abf3518e5ed2 Mon Sep 17 00:00:00 2001
+From: Lennart Poettering <lennart@poettering.net>
+Date: Fri, 4 Dec 2026 12:18:08 +0100
+Subject: [PATCH] dns-packet: refuse QDCOUNT larger than what the packet can
+ hold
+
+Each question needs at least 5 bytes on the wire, hence if the header
+claims more questions than the remaining packet data can possibly
+contain, the packet is invalid anyway. Refuse it early, before sizing any
+allocations after the unverified header field, similar to how we already
+bound the answer section preallocation.
+
+[v255 backport note: src/shared/dns-packet.c is src/resolve/resolved-dns-packet.c
+ in 255.2, and dns_packet_extract_question() has no separate "prealloc" local
+ (upstream introduced that in the follow-up 4518f831, which is not part of this
+ task), so the pre-allocation cap is expressed directly with the new "n_max"
+ bound and set_reserve() switches to n * 2 accordingly. The test additions to
+ the upstream-only src/resolve/test-dns-packet-extract.c are not backported:
+ that file does not exist in 255.2 and the tests rely on v257+ ASSERT_* test
+ macros.]
+
+Index: b/src/resolve/resolved-dns-packet.c
+===================================================================
+--- a/src/resolve/resolved-dns-packet.c
++++ b/src/resolve/resolved-dns-packet.c
+@@ -2206,10 +2206,21 @@ static bool opt_is_good(DnsResourceRecor
+ 
+ static int dns_packet_extract_question(DnsPacket *p, DnsQuestion **ret_question) {
+         _cleanup_(dns_question_unrefp) DnsQuestion *question = NULL;
+-        unsigned n;
++        unsigned n, n_max;
+         int r;
+ 
+         n = DNS_PACKET_QDCOUNT(p);
++
++        /* Calculate the maximum number of potential questions the remaining packet data can actually
++         * contain: p->size - p->rindex are the remaining unread bytes in the packet, and 5U is the minimum
++         * size of each question - 1 (QNAME) + 2 (QTYPE) + 2 (QCLASS). */
++        n_max = (p->size > p->rindex ? p->size - p->rindex : 0) / 5U;
++        if (n > n_max)
++                /* QDCOUNT claims more questions than the remaining packet data can possibly contain (this
++                 * includes the case where there's not enough space left for a single one). Refuse early, so
++                 * that we never allocate an array sized after an unverified header field. */
++                return -EMSGSIZE;
++
+         if (n > 0) {
+                 question = dns_question_new(n);
+                 if (!question)
+@@ -2221,15 +2232,12 @@ static int dns_packet_extract_question(D
+                 if (!keys)
+                         return log_oom();
+ 
+-                /* Pre-allocate the question hashmap, but cap the pre-allocation to a number of questions the
+-                 * packet can realistically contain. That is, pick the minimal value from the claimed number
+-                 * of questions (n) and a maximum number of potential questions the remaining packet data can
+-                 * actually contain: p->size - p->rindex are the remaining unread bytes in the packet, and 5U
+-                 * is the minimum size of each question - 1 (QNAME) + 2 (QTYPE) + 2 (QCLASS).
++                /* Pre-allocate the question hashmap. Note that n has already been verified not to exceed the
++                 * number of questions the packet can realistically contain, see above.
+                  *
+                  * Note for the multiplication: higher multipliers give slightly higher efficiency through
+                  * hash collisions, but the gains quickly drop off after 2. */
+-                r = set_reserve(keys, MIN(n, (p->size - p->rindex) / 5U) * 2);
++                r = set_reserve(keys, n * 2);
+                 if (r < 0)
+                         return r;
+ 

@@ -1,0 +1,340 @@
+From 08ec70947bd7cbf7f63c93b7a18963d567f08e13 Mon Sep 17 00:00:00 2001
+From: Luca Boccassi <luca.boccassi@gmail.com>
+Date: Thu, 17 Dec 2026 14:27:28 +0000
+Subject: [PATCH] journal-remote: reopen the journal after a failed rotation
+
+If journal_file_rotate() archives the old file but fails to create its
+replacement, the shared writer is left without a journal and an assert
+is hit. Retry opening it on the next write instead of passing NULL to
+journal_file_rotate_suggested().
+
+[v255 backport notes]
+- journal_file_rotate()/journal_file_open_reliably() in v255 have no
+  seqnum_id parameter; the existing 5/9-argument variants are used.
+- v255 uses dual_timestamp instead of triple_timestamp, and lacks
+  ASSERT_PTR(); the open helper asserts and dereferences directly.
+- The new unit test src/journal-remote/test-journal-remote.c and its
+  meson.build registration are dropped: the test depends on the newer
+  journal_file_rotate() metrics handling (rotation cannot be made to fail
+  with ENOSPC in v255) and on v257+ ASSERT_* test macros which do not
+  exist in this tree.
+
+---
+diff --git a/src/journal-remote/journal-remote-main.c b/src/journal-remote/journal-remote-main.c
+index da0f20d3..d34d008f 100644
+--- a/src/journal-remote/journal-remote-main.c
++++ b/src/journal-remote/journal-remote-main.c
+@@ -225,7 +225,7 @@ static int process_http_upload(
+                 finished = true;
+ 
+         for (;;) {
+-                r = process_source(source, journal_remote_server_global->file_flags);
++                r = process_source(source);
+                 if (r == -EAGAIN)
+                         break;
+                 if (r < 0) {
+diff --git a/src/journal-remote/journal-remote-parse.c b/src/journal-remote/journal-remote-parse.c
+index e23012c4..7adfc471 100644
+--- a/src/journal-remote/journal-remote-parse.c
++++ b/src/journal-remote/journal-remote-parse.c
+@@ -46,7 +46,7 @@ RemoteSource* source_new(int fd, bool passive_fd, char *name, Writer *writer) {
+         return source;
+ }
+ 
+-int process_source(RemoteSource *source, JournalFileFlags file_flags) {
++int process_source(RemoteSource *source) {
+         int r;
+ 
+         assert(source);
+@@ -70,8 +70,7 @@ int process_source(RemoteSource *source, JournalFileFlags file_flags) {
+         r = writer_write(source->writer,
+                          &source->importer.iovw,
+                          &source->importer.ts,
+-                         &source->importer.boot_id,
+-                         file_flags);
++                         &source->importer.boot_id);
+         if (IN_SET(r, -EBADMSG, -EADDRNOTAVAIL)) {
+                 log_warning_errno(r, "Entry is invalid, ignoring.");
+                 r = 0;
+diff --git a/src/journal-remote/journal-remote-parse.h b/src/journal-remote/journal-remote-parse.h
+index 703035b1..9ff92b26 100644
+--- a/src/journal-remote/journal-remote-parse.h
++++ b/src/journal-remote/journal-remote-parse.h
+@@ -17,4 +17,4 @@ typedef struct RemoteSource {
+ 
+ RemoteSource* source_new(int fd, bool passive_fd, char *name, Writer *writer);
+ void source_free(RemoteSource *source);
+-int process_source(RemoteSource *source, JournalFileFlags file_flags);
++int process_source(RemoteSource *source);
+diff --git a/src/journal-remote/journal-remote-write.c b/src/journal-remote/journal-remote-write.c
+index d794277b..ade10aa7 100644
+--- a/src/journal-remote/journal-remote-write.c
++++ b/src/journal-remote/journal-remote-write.c
+@@ -1,27 +1,16 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+ 
++#include <fcntl.h>
+ #include <libgen.h>
+ 
+ #include "alloc-util.h"
++#include "escape.h"
+ #include "journal-file-util.h"
+ #include "journal-remote.h"
++#include "journal-remote-write.h"
+ #include "path-util.h"
+ #include "stat-util.h"
+ 
+-static int do_rotate(JournalFile **f, MMapCache *m, JournalFileFlags file_flags) {
+-        int r;
+-
+-        r = journal_file_rotate(f, m, file_flags, UINT64_MAX, NULL);
+-        if (r < 0) {
+-                if (*f)
+-                        log_error_errno(r, "Failed to rotate %s: %m", (*f)->path);
+-                else
+-                        log_error_errno(r, "Failed to create rotated journal: %m");
+-        }
+-
+-        return r;
+-}
+-
+ int writer_new(RemoteServer *server, Writer **ret) {
+         _cleanup_(writer_unrefp) Writer *w = NULL;
+         int r;
+@@ -81,20 +70,95 @@ static Writer* writer_free(Writer *w) {
+ 
+ DEFINE_TRIVIAL_REF_UNREF_FUNC(Writer, writer, writer_free);
+ 
++int writer_open_journal(Writer *w) {
++        _cleanup_free_ char *_filename = NULL;
++        const char *filename;
++        int r;
++
++        assert(w);
++        assert(!w->journal);
++        assert(w->server);
++
++        switch (w->server->split_mode) {
++        case JOURNAL_WRITE_SPLIT_NONE:
++                filename = w->server->output;
++                break;
++
++        case JOURNAL_WRITE_SPLIT_HOST: {
++                assert(w->hashmap_key);
++
++                _cleanup_free_ char *name = xescape(w->hashmap_key, "/ ");
++                if (!name)
++                        return log_oom();
++
++                r = asprintf(&_filename, "%s/remote-%s.journal", w->server->output, name);
++                if (r < 0)
++                        return log_oom();
++
++                filename = _filename;
++                break;
++        }
++
++        default:
++                assert_not_reached();
++        }
++
++        r = journal_file_open_reliably(
++                        filename,
++                        O_RDWR|O_CREAT,
++                        w->server->file_flags,
++                        0640,
++                        UINT64_MAX,
++                        &w->metrics,
++                        w->mmap,
++                        /* template= */ NULL,
++                        &w->journal);
++        if (r < 0)
++                return log_error_errno(r, "Failed to open output journal %s: %m", filename);
++
++        log_debug("Opened output file %s", w->journal->path);
++        return 0;
++}
++
++static int writer_rotate(Writer *w) {
++        int r;
++
++        assert(w);
++        assert(w->server);
++
++        r = journal_file_rotate(
++                        &w->journal, w->mmap, w->server->file_flags, UINT64_MAX,
++                        /* deferred_closes= */ NULL);
++        if (r < 0) {
++                if (w->journal)
++                        log_error_errno(r, "Failed to rotate %s: %m", w->journal->path);
++                else
++                        log_error_errno(r, "Failed to create rotated journal: %m");
++        }
++
++        return r;
++}
++
+ int writer_write(Writer *w,
+                  const struct iovec_wrapper *iovw,
+                  const dual_timestamp *ts,
+-                 const sd_id128_t *boot_id,
+-                 JournalFileFlags file_flags) {
++                 const sd_id128_t *boot_id) {
+         int r;
+ 
+         assert(w);
+         assert(!iovw_isempty(iovw));
+ 
+-        if (journal_file_rotate_suggested(w->journal, 0, LOG_DEBUG)) {
+-                log_info("%s: Journal header limits reached or header out-of-date, rotating",
+-                         w->journal->path);
+-                r = do_rotate(&w->journal, w->mmap, file_flags);
++        if (!w->journal || journal_file_rotate_suggested(w->journal, /* max_file_usec= */ 0, LOG_DEBUG)) {
++                /* A writer can outlive the connection that triggered rotation. If journal_file_rotate()
++                 * archived the old file but failed to create its replacement, retry opening it now. */
++                if (!w->journal)
++                        r = writer_open_journal(w);
++                else {
++                        log_info("%s: Journal header limits reached or header out-of-date, rotating",
++                                 w->journal->path);
++
++                        r = writer_rotate(w);
++                }
+                 if (r < 0)
+                         return r;
+                 r = journal_directory_vacuum(w->output, w->metrics.max_use, w->metrics.n_max_files, 0, NULL, /* verbose = */ true);
+@@ -120,7 +184,7 @@ int writer_write(Writer *w,
+                 return r;
+ 
+         log_debug_errno(r, "%s: Write failed, rotating: %m", w->journal->path);
+-        r = do_rotate(&w->journal, w->mmap, file_flags);
++        r = writer_rotate(w);
+         if (r < 0)
+                 return r;
+         else
+diff --git a/src/journal-remote/journal-remote-write.h b/src/journal-remote/journal-remote-write.h
+index 005eaace..5d988828 100644
+--- a/src/journal-remote/journal-remote-write.h
++++ b/src/journal-remote/journal-remote-write.h
+@@ -26,11 +26,11 @@ Writer* writer_unref(Writer *w);
+ 
+ DEFINE_TRIVIAL_CLEANUP_FUNC(Writer*, writer_unref);
+ 
+-int writer_write(Writer *s,
++int writer_open_journal(Writer *w);
++int writer_write(Writer *w,
+                  const struct iovec_wrapper *iovw,
+                  const dual_timestamp *ts,
+-                 const sd_id128_t *boot_id,
+-                 JournalFileFlags file_flags);
++                 const sd_id128_t *boot_id);
+ 
+ typedef enum JournalWriteSplitMode {
+         JOURNAL_WRITE_SPLIT_NONE,
+diff --git a/src/journal-remote/journal-remote.c b/src/journal-remote/journal-remote.c
+index 79010d04..cb6bd760 100644
+--- a/src/journal-remote/journal-remote.c
++++ b/src/journal-remote/journal-remote.c
+@@ -1,7 +1,6 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+ 
+ #include <errno.h>
+-#include <fcntl.h>
+ #include <stdlib.h>
+ #include <sys/prctl.h>
+ #include <stdint.h>
+@@ -12,9 +11,7 @@
+ #include "alloc-util.h"
+ #include "constants.h"
+ #include "errno-util.h"
+-#include "escape.h"
+ #include "fd-util.h"
+-#include "journal-file-util.h"
+ #include "journal-remote-write.h"
+ #include "journal-remote.h"
+ #include "macro.h"
+@@ -28,8 +25,6 @@
+ 
+ #define REMOTE_JOURNAL_PATH "/var/log/journal/remote"
+ 
+-#define filename_escape(s) xescape((s), "/ ")
+-
+ #if HAVE_MICROHTTPD
+ MHDDaemonWrapper *MHDDaemonWrapper_free(MHDDaemonWrapper *d) {
+         if (!d)
+@@ -44,57 +39,6 @@ MHDDaemonWrapper *MHDDaemonWrapper_free(MHDDaemonWrapper *d) {
+ }
+ #endif
+ 
+-static int open_output(RemoteServer *s, Writer *w, const char* host) {
+-        _cleanup_free_ char *_filename = NULL;
+-        const char *filename;
+-        int r;
+-
+-        assert(s);
+-        assert(w);
+-
+-        switch (s->split_mode) {
+-        case JOURNAL_WRITE_SPLIT_NONE:
+-                filename = s->output;
+-                break;
+-
+-        case JOURNAL_WRITE_SPLIT_HOST: {
+-                _cleanup_free_ char *name = NULL;
+-
+-                assert(host);
+-
+-                name = filename_escape(host);
+-                if (!name)
+-                        return log_oom();
+-
+-                r = asprintf(&_filename, "%s/remote-%s.journal", s->output, name);
+-                if (r < 0)
+-                        return log_oom();
+-
+-                filename = _filename;
+-                break;
+-        }
+-
+-        default:
+-                assert_not_reached();
+-        }
+-
+-        r = journal_file_open_reliably(
+-                        filename,
+-                        O_RDWR|O_CREAT,
+-                        s->file_flags,
+-                        0640,
+-                        UINT64_MAX,
+-                        &w->metrics,
+-                        w->mmap,
+-                        NULL,
+-                        &w->journal);
+-        if (r < 0)
+-                return log_error_errno(r, "Failed to open output journal %s: %m", filename);
+-
+-        log_debug("Opened output file %s", w->journal->path);
+-        return 0;
+-}
+-
+ /**********************************************************************
+  **********************************************************************
+  **********************************************************************/
+@@ -151,7 +95,7 @@ int journal_remote_get_writer(RemoteServer *s, const char *host, Writer **writer
+                                 return -ENOMEM;
+                 }
+ 
+-                r = open_output(s, w, host);
++                r = writer_open_journal(w);
+                 if (r < 0)
+                         return r;
+ 
+@@ -409,7 +353,7 @@ int journal_remote_handle_raw_source(
+         source = s->sources[fd];
+         assert(source->importer.fd == fd);
+ 
+-        r = process_source(source, s->file_flags);
++        r = process_source(source);
+         if (journal_importer_eof(&source->importer)) {
+                 size_t remaining;
+ 

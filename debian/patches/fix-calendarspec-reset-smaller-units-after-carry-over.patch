@@ -1,0 +1,136 @@
+From 9ed1b5567ed5cde077bb93395052f1c300f706f4 Mon Sep 17 00:00:00 2001
+From: Hongseok Choi <xjx061277@gmail.com>
+Date: Wed, 30 Sep 2026 13:07:34 +0900
+Subject: [PATCH] calendarspec: reset all smaller units after carrying over a
+ time unit
+
+When a repetition overflows a time unit, find_next() relies on
+tm_within_bounds() to normalize the time and reset the smaller units.
+But only the unit right below the largest changed one is reset, while the
+overflow can carry over more than one unit. E.g. with "*:0/7" at 23:57,
+minute 63 is normalized to 00:03 of the next day, only the hour is reset
+and 00:00 is skipped:
+
+$ systemd-analyze calendar --base-time='2029-12-09 23:57 UTC' '*:0/7'
+...
+    Next elapse: Mon 2029-12-10 00:07:00 UTC
+
+The same happens for hours on the last day of a month and for seconds at
+the end of an hour. Reset all smaller units instead.
+
+Also reset the microseconds when the seconds are carried over into the
+next minute, otherwise "*:*:0,10.5/40" skips the start of the minute.
+
+Finally, let mktime() determine tm_isdst again after the reset, since the
+normalized time and the reset time can be on different sides of a DST
+change. E.g. "*-02/8-10 00:00:50" in Europe/Berlin on 2022-11-01
+normalizes month 18 to June 2023 and resets it to January 1, but with
+tm_isdst still set. mktime() then moves the time back into 2022, and
+find_next() loops until it gives up with "Infinite loop in calendar
+calculation". This could already happen before, but resetting the hour as
+well makes it happen in more cases.
+
+Follow-up for 1e582ede3b04d12aae11fc5378a446a392054f1c and
+cf79f61238fa812d1850987e04d3767ce71dd972.
+
+[v255 backport note: this tree keeps the seconds and the microseconds in a
+single `microsecond` chain (there is no separate spec->second), so the upstream
+find_next() hunk that resets tm_usec when the seconds are carried over into the
+next minute is applied to the combined second/µs matching instead.
+
+[v255 backport note: the tm_year branch of tm_within_bounds() also includes
+the prerequisite day-of-month reset from upstream commit
+cf79f61238fa812d1850987e04d3767ce71dd972 ("calendarspec: day of month also
+needs to be reset when year is changed"), resetting tm_mon, tm_mday, tm_hour,
+tm_min, and tm_sec on year carry-over so year-boundary repetitions do not skip
+00:00:00 on Jan 1.]
+
+Index: b/src/shared/calendarspec.c
+===================================================================
+--- a/src/shared/calendarspec.c
++++ b/src/shared/calendarspec.c
+@@ -1189,18 +1189,22 @@
+         /*
+          * Did any normalization take place? If so, it was out of bounds before.
+          * Normalization could skip next elapse, e.g. result of normalizing 3-33
+-         * is 4-2. This skips 4-1. So reset the sub time unit if upper unit was
+-         * out of bounds. Normalization has occurred implies find_matching_component() > 0,
+-         * other sub time units are already reset in find_next().
++         * is 4-2. This skips 4-1. So reset all sub time units if an upper unit was
++         * out of bounds. The overflow may carry over more than one unit, e.g. 23:63
++         * is normalized to 00:03 of the next day, so resetting only the hour would
++         * skip 00:00.
+          */
+-        if ((cmp = CMP(t.tm_year, tm->tm_year)) != 0)
++        if ((cmp = CMP(t.tm_year, tm->tm_year)) != 0) {
+                 t.tm_mon = 0;
+-        else if ((cmp = CMP(t.tm_mon, tm->tm_mon)) != 0)
+                 t.tm_mday = 1;
+-        else if ((cmp = CMP(t.tm_mday, tm->tm_mday)) != 0)
+-                t.tm_hour = 0;
++                t.tm_hour = t.tm_min = t.tm_sec = 0;
++        } else if ((cmp = CMP(t.tm_mon, tm->tm_mon)) != 0) {
++                t.tm_mday = 1;
++                t.tm_hour = t.tm_min = t.tm_sec = 0;
++        } else if ((cmp = CMP(t.tm_mday, tm->tm_mday)) != 0)
++                t.tm_hour = t.tm_min = t.tm_sec = 0;
+         else if ((cmp = CMP(t.tm_hour, tm->tm_hour)) != 0)
+-                t.tm_min = 0;
++                t.tm_min = t.tm_sec = 0;
+         else if ((cmp = CMP(t.tm_min, tm->tm_min)) != 0)
+                 t.tm_sec = 0;
+         else
+@@ -1208,8 +1212,12 @@
+ 
+         if (cmp < 0)
+                 return -EDEADLK; /* Refuse to go backward */
+-        if (cmp > 0)
++        if (cmp > 0) {
++                /* The reset above may have moved the time across a DST change (e.g. June → January 1),
++                 * so the tm_isdst of the normalized time may be wrong. Let mktime() determine it again. */
++                t.tm_isdst = -1;
+                 *tm = t;
++        }
+         return cmp == 0;
+ }
+ 
+@@ -1335,8 +1341,11 @@
+                         c.tm_sec = tm_usec = 0;
+                         continue;
+                 }
+-                if (r == 0)
++                if (r == 0) {
++                        /* The seconds were carried over into the next minute, which starts at 0 μs */
++                        tm_usec = 0;
+                         continue;
++                }
+ 
+                 *tm = c;
+                 *usec = tm_usec;
+Index: b/src/test/test-calendarspec.c
+===================================================================
+--- a/src/test/test-calendarspec.c
++++ b/src/test/test-calendarspec.c
+@@ -203,6 +203,22 @@
+         test_next("Mon 2017-05~07/1 UTC", "", 12345, 1496016000000000);
+         test_next("*-*-01/5 04:00:00 UTC", "", 1646010000000000, 1646107200000000);
+         test_next("*-01/7-01 04:00:00 UTC", "", 1664607600000000, 1672545600000000);
++        /* The repetition overflows into a larger time unit, so all smaller units must be reset,
++         * e.g. 23:63 is normalized to 00:03 of the next day, which must become 00:00 */
++        test_next("*-*-* *:00/7:00 UTC", "", 1646607420000000, 1646607600000000);
++        test_next("*-*-* *:00/7:00 UTC", "", 1646611020000000, 1646611200000000);
++        test_next("*-*-* *:00/7:00 UTC", "", 1651363020000000, 1651363200000000);
++        test_next("*-*-* *:00/7:00 UTC", "", 1672531020000000, 1672531200000000);
++        test_next("*-*-* 00/5:00:00 UTC", "", 1646604000000000, 1646611200000000);
++        test_next("*-*-* 00/5:00:00 UTC", "", 1651356000000000, 1651363200000000);
++        test_next("*-*-* 00/5:00:00 UTC", "", 1672524000000000, 1672531200000000);
++        test_next("*-*-* *:*:00/7 UTC", "", 1646564397000000, 1646564400000000);
++        test_next("*-*-* *:*:00/7 UTC", "", 1646611197000000, 1646611200000000);
++        test_next("*-*-* *:*:00/7 UTC", "", 1651363197000000, 1651363200000000);
++        test_next("*-*-* *:*:00/7 UTC", "", 1672531197000000, 1672531200000000);
++        test_next("*-*-* *:*:00,10.5/40 UTC", "", 1646560851000000, 1646560860000000);
++        /* June 2023 is reset to January 1, which must not keep the DST flag of June */
++        test_next("*-02/8-10 00:00:50", "Europe/Berlin", 1667257200000000, 1675983650000000);
+         test_next("2017-08-06 9,11,13,15,17:00 UTC", "", 1502029800000000, 1502031600000000);
+         test_next("2017-08-06 9..17/2:00 UTC", "", 1502029800000000, 1502031600000000);
+         test_next("2016-12-* 3..21/6:00 UTC", "", 1482613200000001, 1482634800000000);

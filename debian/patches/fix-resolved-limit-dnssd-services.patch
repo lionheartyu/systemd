@@ -1,0 +1,118 @@
+From d998fd778d35ecb0378c6b038c61fbeb746fd3f1 Mon Sep 17 00:00:00 2001
+From: Yu Watanabe <yu@amutable.com>
+Date: Mon, 14 Dec 2026 13:27:46 +0900
+Subject: [PATCH] resolved: limit the number of DNS-SD services
+
+Previously, there was no limit on the number of DNS-SD services, hence a
+client authorized to register services could make resolved allocate an
+unbounded amount of memory and announce an unbounded number of records.
+The limit can be changed with $SYSTEMD_RESOLVED_DNSSD_SERVICES_MAX.
+
+[v255 backport note: v255 still uses the pre-rename DNS-SD code, so
+ DnssdRegisteredService is DnssdService, manager->dnssd_registered_services is
+ manager->dnssd_services (plain string_hash_ops), service->id keeps its
+ post-rename name, and the loader helper is dnssd_service_load() with a
+ "path" argument instead of dnssd_registered_service_load().
+ secure_getenv_uint64() does not exist in v255, its equivalent is
+ getenv_uint64_secure() in src/basic/env-util.h with identical semantics.
+ docs/ENVIRONMENT.md has no $SYSTEMD_RESOLVED_DNSSD_TXT_RECORDS_MAX entry yet,
+ so the new variable is documented right after
+ $SYSTEMD_RESOLVED_SYNTHESIZE_HOSTNAME in the systemd-resolved section.]
+
+Index: repo/docs/ENVIRONMENT.md
+===================================================================
+--- repo.orig/docs/ENVIRONMENT.md
++++ repo/docs/ENVIRONMENT.md
+@@ -341,6 +341,11 @@ All tools:
+ * `$SYSTEMD_RESOLVED_SYNTHESIZE_HOSTNAME` — if set to "0", `systemd-resolved`
+   won't synthesize system hostname on both regular and reverse lookups.
+ 
++* `$SYSTEMD_RESOLVED_DNSSD_SERVICES_MAX` — takes a positive integer. Defaults
++  to 1024. Limits the number of DNS-SD services that `systemd-resolved` may
++  register, including both the ones loaded from `*.dnssd` files and the ones
++  registered at runtime.
++
+ `systemd-sysext`:
+ 
+ * `$SYSTEMD_SYSEXT_HIERARCHIES` — this variable may be used to override which
+Index: repo/src/resolve/resolved-bus.c
+===================================================================
+--- repo.orig/src/resolve/resolved-bus.c
++++ repo/src/resolve/resolved-bus.c
+@@ -2054,6 +2054,10 @@ static int bus_method_register_service(s
+         if (r == 0)
+                 return 1; /* Polkit will call us back */
+ 
++        if (hashmap_size(m->dnssd_services) >= dnssd_services_max())
++                return sd_bus_error_setf(error, SD_BUS_ERROR_LIMITS_EXCEEDED,
++                                         "Too many DNS-SD services (maximum is %u).", dnssd_services_max());
++
+         r = hashmap_ensure_put(&m->dnssd_services, &string_hash_ops, service->id, service);
+         if (r < 0)
+                 return r;
+Index: repo/src/resolve/resolved-dnssd.c
+===================================================================
+--- repo.orig/src/resolve/resolved-dnssd.c
++++ repo/src/resolve/resolved-dnssd.c
+@@ -3,6 +3,7 @@
+ #include "conf-files.h"
+ #include "conf-parser.h"
+ #include "constants.h"
++#include "env-util.h"
+ #include "path-util.h"
+ #include "resolved-conf.h"
+ #include "resolved-dns-rr.h"
+@@ -77,6 +78,29 @@ static int dnssd_id_from_path(const char
+         return 0;
+ }
+ 
++#define DNSSD_SERVICES_MAX_DEFAULT 1024U
++
++unsigned dnssd_services_max(void) {
++        static unsigned cached = 0;
++        int r;
++
++        /* The limit applies to all services, both loaded from .dnssd files and registered at runtime. */
++
++        if (cached > 0)
++                return cached;
++
++        uint64_t value;
++        r = getenv_uint64_secure("SYSTEMD_RESOLVED_DNSSD_SERVICES_MAX", &value);
++        if (r < 0 && r != -ENXIO)
++                log_warning_errno(r, "Failed to parse environment variable $SYSTEMD_RESOLVED_DNSSD_SERVICES_MAX, ignoring: %m");
++        if (r < 0 || value == 0)
++                cached = DNSSD_SERVICES_MAX_DEFAULT;
++        else
++                cached = MIN(value, (uint64_t) UINT_MAX);
++
++        return cached;
++}
++
+ static int dnssd_service_load(Manager *manager, const char *path) {
+         _cleanup_(dnssd_service_freep) DnssdService *service = NULL;
+         _cleanup_(dnssd_txtdata_freep) DnssdTxtData *txt_data = NULL;
+@@ -136,6 +160,11 @@ static int dnssd_service_load(Manager *m
+                 TAKE_PTR(txt_data);
+         }
+ 
++        if (hashmap_size(manager->dnssd_services) >= dnssd_services_max())
++                return log_warning_errno(SYNTHETIC_ERRNO(E2BIG),
++                                         "%s: Too many DNS-SD services (maximum is %u), ignoring file.",
++                                         path, dnssd_services_max());
++
+         r = hashmap_ensure_put(&manager->dnssd_services, &string_hash_ops, service->id, service);
+         if (r < 0)
+                 return r;
+Index: repo/src/resolve/resolved-dnssd.h
+===================================================================
+--- repo.orig/src/resolve/resolved-dnssd.h
++++ repo/src/resolve/resolved-dnssd.h
+@@ -54,6 +54,7 @@ DEFINE_TRIVIAL_CLEANUP_FUNC(DnssdService
+ DEFINE_TRIVIAL_CLEANUP_FUNC(DnssdTxtData*, dnssd_txtdata_free);
+ 
+ int dnssd_render_instance_name(Manager *m, DnssdService *s, char **ret);
++unsigned dnssd_services_max(void);
+ int dnssd_load(Manager *manager);
+ int dnssd_txt_item_new_from_string(const char *key, const char *value, DnsTxtItem **ret_item);
+ int dnssd_txt_item_new_from_data(const char *key, const void *value, const size_t size, DnsTxtItem **ret_item);

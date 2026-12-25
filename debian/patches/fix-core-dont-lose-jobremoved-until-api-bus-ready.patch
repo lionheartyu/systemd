@@ -1,0 +1,379 @@
+From 69739e0d1461a029db3d5e99eed040687c462646 Mon Sep 17 00:00:00 2001
+From: Chris Down <chris@chrisdown.name>
+Date: Thu, 3 Dec 2026 14:42:38 -0500
+Subject: [PATCH] core: Don't lose JobRemoved while the API bus is being set up
+ (#44506)
+
+Since 1166f4472d76 ("core/dbus: do not block the manager on GetId during
+bus (re-)connection"), we only request our name on the API bus once the
+reply to GetId() comes in. Bus clients match JobRemoved on that name, so
+if a job finishes in the meantime, for example right after a
+daemon-reexec while the bus daemon is slow to answer, whoever waits for
+it over the bus never hears about it. As it is now, "systemctl start"
+just hangs forever when it goes through the bus daemon, and so does
+anything else waiting for a job that way.
+
+Nobody is tracked on the API bus until then either, so we don't even
+send the signal there.
+
+Let's hold JobRemoved back until the API bus is set up, if anybody might
+want it by then. The job is gone by that point, so keep its ID, unit and
+result instead. That also lets us serialise them, since we may well be
+reexecuted again before the bus daemon gets around to answering.
+
+If the connection goes away before it's set up, the subscribers are kept
+for the next one, so keep the signals for them as well. Nothing else
+bounds how many of them we hold if the bus daemon never answers, so stop
+at 1024.
+
+The change signals of units get lost in the same window, because
+unit_add_to_dbus_queue() doesn't queue a unit when nobody is tracked.
+For example, "systemd-run --wait" waits forever if its service exits in
+the meantime. The first commit queues the unit if there are clients that
+we are yet to track again, and the held JobRemoved is sent after the
+change signal of its unit, so that clients on the API bus still see the
+unit change first, like everybody else does.
+
+[Backport note for deepin (systemd 255.2): this tree has neither the
+Manager.api_bus_ready field nor the asynchronous GetId()-based API bus setup
+introduced by upstream 1166f4472d76 (PR #42981), so "the API bus is fully up" is
+expressed as sd_bus_is_ready(m->api_bus) > 0, consistent with the already
+backported fix-core-wait-api-bus-before-tracking-deserialised-clients.patch
+(PR #44504). The list of subscribers that are yet to be tracked again is
+m->deserialized_subscribed here (upstream renamed it to Manager.subscribed_as_strv
+in v257), and the deferred bus client tracking of that patch is triggered from
+bus_request_name_reply(), the reply to the asynchronous RequestName() call, which
+this tree uses instead of api_bus_instance_id_reply(). Thus the held back
+JobRemoved signals are flushed from bus_request_name_reply() too, and the upstream
+hunks touching api_bus_instance_id_reply() (dropping the held signals when the bus
+instance ID changed) and bus_init_api() have no counterpart here and are dropped.
+There is no src/core/varlink-unit.h in 255.2, so only the D-Bus unit change signal
+is sent ahead of the held JobRemoved signal.
+
+The new test fragment test/units/TEST-07-PID1.reexec-job-removed.sh is dropped:
+255.2 still ships the monolithic test/units/testsuite-07.*.sh tests, and per-test
+TEST-07-PID1.*.sh fragments are not wired into the integration test runner.]
+
+Index: systemd/src/core/dbus-job.c
+===================================================================
+--- systemd.orig/src/core/dbus-job.c	2026-12-24 22:02:17.370279917 +0800
++++ systemd/src/core/dbus-job.c	2026-12-24 22:03:17.970372087 +0800
+@@ -9,11 +9,17 @@
+ #include "dbus-unit.h"
+ #include "dbus-util.h"
+ #include "dbus.h"
++#include "extract-word.h"
+ #include "job.h"
+ #include "log.h"
++#include "parse-util.h"
+ #include "selinux-access.h"
++#include "serialize.h"
+ #include "string-util.h"
+ #include "strv.h"
++#include "unit-name.h"
++
++#define HELD_JOB_REMOVED_MAX 1024U
+ 
+ static BUS_DEFINE_PROPERTY_GET_ENUM(property_get_type, job_type, JobType);
+ static BUS_DEFINE_PROPERTY_GET_ENUM(property_get_state, job_state, JobState);
+@@ -270,16 +276,15 @@
+         bus_job_send_change_signal(j);
+ }
+ 
+-static int send_removed_signal(sd_bus *bus, void *userdata) {
++static int send_removed_signal_full(sd_bus *bus, uint32_t id, const char *unit, JobResult result) {
+         _cleanup_(sd_bus_message_unrefp) sd_bus_message *m = NULL;
+         _cleanup_free_ char *p = NULL;
+-        Job *j = ASSERT_PTR(userdata);
+         int r;
+ 
+         assert(bus);
++        assert(unit);
+ 
+-        p = job_dbus_path(j);
+-        if (!p)
++        if (asprintf(&p, "/org/freedesktop/systemd1/job/%" PRIu32, id) < 0)
+                 return -ENOMEM;
+ 
+         r = sd_bus_message_new_signal(
+@@ -291,11 +296,125 @@
+         if (r < 0)
+                 return r;
+ 
+-        r = sd_bus_message_append(m, "uoss", j->id, p, j->unit->id, job_result_to_string(j->result));
++        r = sd_bus_message_append(m, "uoss", id, p, unit, job_result_to_string(result));
+         if (r < 0)
+                 return r;
+ 
+-        return sd_bus_send(bus, m, NULL);
++        return sd_bus_send(bus, m, /* ret_cookie= */ NULL);
++}
++
++static int send_removed_signal(sd_bus *bus, void *userdata) {
++        Job *j = ASSERT_PTR(userdata);
++
++        return send_removed_signal_full(bus, j->id, j->unit->id, j->result);
++}
++
++static int held_job_removed_add(Manager *m, uint32_t id, const char *unit, JobResult result) {
++        _cleanup_free_ char *u = NULL;
++
++        assert(m);
++        assert(unit);
++
++        /* Nothing else limits how many of these we keep if the bus daemon never answers. */
++        if (m->n_held_job_removed >= HELD_JOB_REMOVED_MAX)
++                return -ENOBUFS;
++
++        u = strdup(unit);
++        if (!u)
++                return -ENOMEM;
++
++        if (!GREEDY_REALLOC(m->held_job_removed, m->n_held_job_removed + 1))
++                return -ENOMEM;
++
++        m->held_job_removed[m->n_held_job_removed++] = (HeldJobRemoved) {
++                .id = id,
++                .unit = TAKE_PTR(u),
++                .result = result,
++        };
++
++        return 0;
++}
++
++static int hold_removed_signal(Job *j) {
++        assert(j);
++
++        /* While the API bus is still connecting we don't own our name on it yet and nobody is tracked on it,
++         * so nothing is sent there, see bus_request_name_reply(). Keep the signal until then if anybody might
++         * want it by then: the clients of the job or the subscribers that we're yet to track again. */
++        if (!j->manager->api_bus || sd_bus_is_ready(j->manager->api_bus) > 0)
++                return 0;
++        if (strv_isempty(j->deserialized_clients) && strv_isempty(j->manager->deserialized_subscribed))
++                return 0;
++
++        return held_job_removed_add(j->manager, j->id, j->unit->id, j->result);
++}
++
++void bus_job_send_held_removed_signals(Manager *m, sd_bus *bus) {
++        int r;
++
++        assert(m);
++        assert(bus);
++
++        FOREACH_ARRAY(h, m->held_job_removed, m->n_held_job_removed) {
++                /* The change signal of the unit is waiting in the D-Bus queue too, see
++                 * manager_dispatch_dbus_queue(). Send it first, like it does, so that clients on the API
++                 * bus see the unit change before JobRemoved as well. */
++                Unit *u = manager_get_unit(m, h->unit);
++                if (u && u->in_dbus_queue)
++                        bus_unit_send_change_signal(u);
++
++                r = send_removed_signal_full(bus, h->id, h->unit, h->result);
++                if (r < 0)
++                        log_debug_errno(r, "Failed to send held back job remove signal for %u, ignoring: %m",
++                                        h->id);
++        }
++
++        bus_job_free_held_removed_signals(m);
++}
++
++void bus_job_free_held_removed_signals(Manager *m) {
++        assert(m);
++
++        FOREACH_ARRAY(h, m->held_job_removed, m->n_held_job_removed)
++                free(h->unit);
++
++        m->held_job_removed = mfree(m->held_job_removed);
++        m->n_held_job_removed = 0;
++}
++
++void bus_job_serialize_held_removed_signals(Manager *m, FILE *f) {
++        assert(m);
++        assert(f);
++
++        FOREACH_ARRAY(h, m->held_job_removed, m->n_held_job_removed)
++                (void) serialize_item_format(f, "held-job-removed", "%" PRIu32 " %s %s",
++                                             h->id, job_result_to_string(h->result), h->unit);
++}
++
++int bus_job_deserialize_held_removed_signal(Manager *m, const char *value) {
++        _cleanup_free_ char *id_str = NULL, *result_str = NULL;
++        const char *p = ASSERT_PTR(value);
++        JobResult result;
++        uint32_t id;
++        int r;
++
++        assert(m);
++
++        r = extract_many_words(&p, /* separators= */ NULL, /* flags= */ 0, &id_str, &result_str, NULL);
++        if (r < 0)
++                return r;
++        if (r != 2 || !unit_name_is_valid(p, UNIT_NAME_PLAIN|UNIT_NAME_INSTANCE))
++                return -EINVAL;
++
++        r = safe_atou32(id_str, &id);
++        if (r < 0)
++                return r;
++
++        result = job_result_from_string(result_str);
++        if (result < 0)
++                return result;
++
++        return held_job_removed_add(m, id, p, result);
+ }
+ 
+ void bus_job_send_removed_signal(Job *j) {
+@@ -312,6 +431,10 @@
+         r = bus_foreach_bus(j->manager, j->bus_track, send_removed_signal, j);
+         if (r < 0)
+                 log_debug_errno(r, "Failed to send job remove signal for %u: %m", j->id);
++
++        r = hold_removed_signal(j);
++        if (r < 0)
++                log_debug_errno(r, "Failed to hold back job remove signal for %u, ignoring: %m", j->id);
+ }
+ 
+ static int bus_job_track_handler(sd_bus_track *t, void *userdata) {
+Index: systemd/src/core/dbus-job.h
+===================================================================
+--- systemd.orig/src/core/dbus-job.h	2026-12-24 22:02:17.370279917 +0800
++++ systemd/src/core/dbus-job.h	2026-12-24 22:02:17.364279710 +0800
+@@ -16,5 +16,10 @@
+ void bus_job_send_pending_change_signal(Job *j, bool including_new);
+ void bus_job_send_removed_signal(Job *j);
+ 
++void bus_job_send_held_removed_signals(Manager *m, sd_bus *bus);
++void bus_job_free_held_removed_signals(Manager *m);
++void bus_job_serialize_held_removed_signals(Manager *m, FILE *f);
++int bus_job_deserialize_held_removed_signal(Manager *m, const char *value);
++
+ int bus_job_coldplug_bus_track(Job *j);
+ int bus_job_track_sender(Job *j, sd_bus_message *m);
+Index: systemd/src/core/dbus.c
+===================================================================
+--- systemd.orig/src/core/dbus.c	2026-12-24 22:02:17.370279917 +0800
++++ systemd/src/core/dbus.c	2026-12-24 22:03:14.000000000 +0800
+@@ -830,6 +830,10 @@
+          * looking up the deserialized client names cannot block anymore. */
+         bus_coldplug_deferred_tracks(m);
+ 
++        /* Our name is requested now, so these can go out. Do so after tracking the clients again, since the
++         * change signals of the units are only sent if somebody is tracked. */
++        bus_job_send_held_removed_signals(m, sd_bus_message_get_bus(reply));
++
+         return 0;
+ }
+ 
+Index: systemd/src/core/manager-serialize.c
+===================================================================
+--- systemd.orig/src/core/manager-serialize.c	2026-12-24 22:02:17.370279917 +0800
++++ systemd/src/core/manager-serialize.c	2026-12-24 22:02:17.365279745 +0800
+@@ -2,6 +2,7 @@
+ 
+ #include "clean-ipc.h"
+ #include "core-varlink.h"
++#include "dbus-job.h"
+ #include "dbus.h"
+ #include "fd-util.h"
+ #include "fileio.h"
+@@ -156,6 +157,11 @@
+ 
+         bus_track_serialize(m->subscribed, f, "subscribed");
+ 
++        /* The held back JobRemoved signals stay around on daemon-reload (in contrast to reexec), hence only
++         * pass them along if we'll go away. */
++        if (m->objective != MANAGER_RELOAD)
++                bus_job_serialize_held_removed_signals(m, f);
++
+         r = dynamic_user_serialize(m, f, fds);
+         if (r < 0)
+                 return r;
+@@ -496,6 +502,15 @@
+ 
+                         if (strv_extend(&m->deserialized_subscribed, val) < 0)
+                                 return -ENOMEM;
++                } else if ((val = startswith(l, "held-job-removed="))) {
++
++                        r = bus_job_deserialize_held_removed_signal(m, val);
++                        if (r == -ENOMEM)
++                                return r;
++                        if (r < 0)
++                                log_notice_errno(r,
++                                                 "Failed to deserialize held back JobRemoved signal '%s', ignoring: %m",
++                                                 val);
+                 } else if ((val = startswith(l, "varlink-server-socket-address="))) {
+                         if (!m->varlink_server && MANAGER_IS_SYSTEM(m)) {
+                                 r = manager_varlink_init(m);
+Index: systemd/src/core/manager.c
+===================================================================
+--- systemd.orig/src/core/manager.c	2026-12-24 22:02:17.370279917 +0800
++++ systemd/src/core/manager.c	2026-12-24 22:02:17.366279779 +0800
+@@ -1637,6 +1637,8 @@
+         bus_done(m);
+         manager_varlink_done(m);
+ 
++        bus_job_free_held_removed_signals(m);
++
+         exec_shared_runtime_vacuum(m);
+         hashmap_free(m->exec_shared_runtime_by_id);
+ 
+Index: systemd/src/core/manager.h
+===================================================================
+--- systemd.orig/src/core/manager.h	2026-12-24 22:02:17.370279917 +0800
++++ systemd/src/core/manager.h	2026-12-24 22:02:17.366279779 +0800
+@@ -183,6 +183,13 @@
+         struct rlimit *rlimit[_RLIMIT_MAX];
+ } UnitDefaults;
+ 
++/* A JobRemoved signal that can't go out on the API bus yet, see bus_job_send_removed_signal(). */
++typedef struct HeldJobRemoved {
++        uint32_t id;
++        char *unit;
++        JobResult result;
++} HeldJobRemoved;
++
+ struct Manager {
+         /* Note that the set of units we know of is allowed to be
+          * inconsistent. However the subset of it that is loaded may
+@@ -332,6 +339,12 @@
+         sd_bus_track *subscribed;
+         char **deserialized_subscribed;
+ 
++        /* JobRemoved signals that have to wait until the API bus is set up, since before that we neither
++         * own our name on it nor track anybody on it, see bus_request_name_reply(). Their jobs are gone
++         * already, so we keep what we need to build the signal, which also lets us serialize them. */
++        HeldJobRemoved *held_job_removed;
++        size_t n_held_job_removed;
++
+         /* This is used during reloading: before the reload we queue
+          * the reply message here, and afterwards we send it */
+         sd_bus_message *pending_reload_message;
+Index: systemd/src/core/unit.c
+===================================================================
+--- systemd.orig/src/core/unit.c	2026-12-24 22:02:17.370279917 +0800
++++ systemd/src/core/unit.c	2026-12-24 22:02:17.366279779 +0800
+@@ -627,6 +627,15 @@
+         u->in_gc_queue = true;
+ }
+ 
++static bool unit_has_untracked_bus_clients(Unit *u) {
++        assert(u);
++
++        /* While the API bus is still connecting, the subscribers and the clients referencing the unit that
++         * we deserialized aren't tracked again yet, see bus_coldplug_deferred_tracks(). */
++        return u->manager->api_bus && sd_bus_is_ready(u->manager->api_bus) <= 0 &&
++                (!strv_isempty(u->manager->deserialized_subscribed) || !strv_isempty(u->deserialized_refs));
++}
++
+ void unit_add_to_dbus_queue(Unit *u) {
+         assert(u);
+         assert(u->type != _UNIT_TYPE_INVALID);
+@@ -637,6 +646,7 @@
+         /* Shortcut things if nobody cares */
+         if (sd_bus_track_count(u->manager->subscribed) <= 0 &&
+             sd_bus_track_count(u->bus_track) <= 0 &&
++            !unit_has_untracked_bus_clients(u) &&
+             set_isempty(u->manager->private_buses)) {
+                 u->sent_dbus_new_signal = true;
+                 return;

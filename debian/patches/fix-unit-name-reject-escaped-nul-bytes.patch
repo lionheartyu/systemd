@@ -1,0 +1,71 @@
+From fb89c26f3f6533beeaea269bd344e6ae327a1cee Mon Sep 17 00:00:00 2001
+From: Adrian Vovk <adrianvovk@gmail.com>
+Date: Thu, 29 Oct 2026 13:33:14 -0400
+Subject: [PATCH] unit-name: Reject escaped NUL bytes
+
+The unit_name_unescape and unit_name_path_unescape helpers return C
+strings, which do not support NUL bytes in the middle.
+
+However, the escaped string doesn't necessarily come from a trusted
+source, and so an attacker could potentially smuggle in a NUL byte via
+the escaping and use the early termination to trick whatever is looking
+at the un-escaped string. Thus, this commit rejects such input as a
+hardening measure.
+
+The escaping format is defined in the systemd.unit(5) man page, which
+already explicitly excludes NUL bytes from the valid charset. The
+encoder will also never produce the "\x00" sequence. Thus: this is just
+enforcing documented behavior
+
+Index: b/src/basic/unit-name.c
+===================================================================
+--- a/src/basic/unit-name.c
++++ b/src/basic/unit-name.c
+@@ -360,20 +360,22 @@
+                 if (*f == '-')
+                         *(t++) = '/';
+                 else if (*f == '\\') {
+-                        int a, b;
+-
+                         if (f[1] != 'x')
+                                 return -EINVAL;
+ 
+-                        a = unhexchar(f[2]);
++                        int a = unhexchar(f[2]);
+                         if (a < 0)
+                                 return -EINVAL;
+ 
+-                        b = unhexchar(f[3]);
++                        int b = unhexchar(f[3]);
+                         if (b < 0)
+                                 return -EINVAL;
+ 
+-                        *(t++) = (char) (((uint8_t) a << 4U) | (uint8_t) b);
++                        char c = (char) (((uint8_t) a << 4U) | (uint8_t) b);
++                        if (c == '\0')
++                                return -EINVAL;
++
++                        *(t++) = c;
+                         f += 3;
+                 } else
+                         *(t++) = *f;
+Index: b/src/test/test-unit-name.c
+===================================================================
+--- a/src/test/test-unit-name.c
++++ b/src/test/test-unit-name.c
+@@ -661,6 +661,7 @@
+         test_unit_name_path_unescape_one("foo-bar", "/foo/bar", 0);
+         test_unit_name_path_unescape_one("foo-.bar", "/foo/.bar", 0);
+         test_unit_name_path_unescape_one("foo-bar-baz", "/foo/bar/baz", 0);
++        test_unit_name_path_unescape_one("foo-bar\\x2dbaz", "/foo/bar-baz", 0);
+         test_unit_name_path_unescape_one("-", "/", 0);
+         test_unit_name_path_unescape_one("--", NULL, -EINVAL);
+         test_unit_name_path_unescape_one("-foo-bar", NULL, -EINVAL);
+@@ -669,6 +670,7 @@
+         test_unit_name_path_unescape_one(".-bar", NULL, -EINVAL);
+         test_unit_name_path_unescape_one("foo-..", NULL, -EINVAL);
+         test_unit_name_path_unescape_one("", NULL, -EINVAL);
++        test_unit_name_path_unescape_one("foo-bar\\x00baz", NULL, -EINVAL);
+ }
+ 
+ static void test_unit_name_to_prefix_one(const char *input, int ret, const char *output) {

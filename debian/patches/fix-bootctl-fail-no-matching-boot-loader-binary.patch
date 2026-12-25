@@ -1,0 +1,456 @@
+From bf9a3f7187bc89534565bd8ff470c7fe460d8736 Mon Sep 17 00:00:00 2001
+From: Jonghyun An <markajh@gmail.com>
+Date: Fri, 23 Oct 2026 11:06:13 +0900
+Subject: [PATCH] bootctl: fail when no matching boot loader binary is
+ available
+
+An existing source directory without the matching boot loader can make
+install report success without installing systemd-boot. Copying other EFI
+binaries before reporting this error also makes is-installed report yes.
+
+Check for the primary loader before copying and retry the host directory
+in auto mode when the image has no matching loader. Keep the existing
+graceful policy and per-file ENOENT fallback.
+
+Add offline CLI coverage with temporary root and ESP directories.
+
+Fixes #41312
+
+diff --git a/src/boot/bootctl-install.c b/src/boot/bootctl-install.c
+index bacbbb29..6d752dd0 100644
+--- a/src/boot/bootctl-install.c
++++ b/src/boot/bootctl-install.c
+@@ -319,8 +319,8 @@ static int create_subdirs(const char *root, const char * const *subdirs) {
+ }
+ 
+ 
+-static int copy_one_file(const char *esp_path, const char *name, bool force) {
+-        char *root = IN_SET(arg_install_source, ARG_INSTALL_SOURCE_AUTO, ARG_INSTALL_SOURCE_IMAGE) ? arg_root : NULL;
++static int copy_one_file(const char *esp_path, const char *name, bool from_image, bool force) {
++        const char *root = from_image ? arg_root : NULL;
+         _cleanup_free_ char *source_path = NULL, *dest_path = NULL, *p = NULL, *q = NULL;
+         const char *e;
+         char *dest_name, *s;
+@@ -336,16 +336,27 @@ static int copy_one_file(const char *esp_path, const char *name, bool force) {
+                 return log_oom();
+ 
+         r = chase(p, root, CHASE_PREFIX_ROOT|CHASE_PROHIBIT_SYMLINKS, &source_path, NULL);
+-        /* If we had a root directory to try, we didn't find it and we are in auto mode, retry on the host */
+-        if (r == -ENOENT && root && arg_install_source == ARG_INSTALL_SOURCE_AUTO)
+-                r = chase(p, NULL, CHASE_PREFIX_ROOT|CHASE_PROHIBIT_SYMLINKS, &source_path, NULL);
+-        if (r < 0)
++        if (r < 0 && (r != -ENOENT || arg_install_source != ARG_INSTALL_SOURCE_AUTO))
+                 return log_error_errno(r,
+                                        "Failed to resolve path %s%s%s: %m",
+                                        p,
+                                        root ? " under directory " : "",
+                                        strempty(root));
+ 
++        /* Prefer the directory we enumerated. In auto mode, retain the per-file host fallback for image
++         * entries that disappeared or are dangling symlinks. */
++        if (r < 0) {
++                log_debug("'%s' not found under '%s', trying the host.", p, empty_to_root(root));
++
++                r = chase(p, NULL, CHASE_PREFIX_ROOT|CHASE_PROHIBIT_SYMLINKS, &source_path, NULL);
++                if (r < 0)
++                        return log_error_errno(r,
++                                               "Failed to resolve path %s%s%s: %m",
++                                               p,
++                                               root ? " under directory " : "",
++                                               strempty(root));
++        }
++
+         q = path_join("/EFI/systemd/", dest_name);
+         if (!q)
+                 return log_oom();
+@@ -379,50 +390,135 @@ static int copy_one_file(const char *esp_path, const char *name, bool force) {
+         return ret;
+ }
+ 
+-static int install_binaries(const char *esp_path, const char *arch, bool force) {
++static int dir_has_boot_loader(DIR *d, const char *path, const char *arch) {
++        /* Checks whether the directory has the systemd-boot binary that install_binaries() is supposed to
++         * install. Only systemd-boot itself counts, not any other EFI binary that happens to match. Unless
++         * installing for all architectures, it also has to be the one for the requested architecture, i.e.
++         * the one that copy_one_file() also installs as BOOT<ARCH>.EFI, and not e.g.
++         * "systemd-boot-extrax64.efi". */
++
++        assert(d);
++        assert(path);
++
++        const char *suffix = strjoina(strempty(arch), ".efi");
++        const char *suffix_signed = strjoina(strempty(arch), ".efi.signed");
++
++        FOREACH_DIRENT(de, d, return log_error_errno(errno, "Failed to read \"%s\": %m", path)) {
++                if (!endswith_no_case(de->d_name, suffix) && !endswith_no_case(de->d_name, suffix_signed))
++                        continue;
++
++                const char *e = startswith(de->d_name, "systemd-boot");
++                if (e && (isempty(arch) || strcaseeq(e, suffix) || strcaseeq(e, suffix_signed)))
++                        return true;
++        }
++
++        return false;
++}
++
++static int install_binaries(const char *esp_path, const char *arch, bool force, bool graceful) {
+         char *root = IN_SET(arg_install_source, ARG_INSTALL_SOURCE_AUTO, ARG_INSTALL_SOURCE_IMAGE) ? arg_root : NULL;
+         _cleanup_closedir_ DIR *d = NULL;
+         _cleanup_free_ char *path = NULL;
+-        int r;
++        int r, ret = 0;
++
++        assert(esp_path);
++
++        const char *fn = strjoina("systemd-boot", isempty(arch) ? "*" : arch, ".efi");
++
++        bool from_image = false, found_loader = false;
+ 
+         r = chase_and_opendir(BOOTLIBDIR, root, CHASE_PREFIX_ROOT|CHASE_PROHIBIT_SYMLINKS, &path, &d);
++        if (r < 0 && (r != -ENOENT || arg_install_source != ARG_INSTALL_SOURCE_AUTO))
++                return log_error_errno(r, "Failed to open boot loader directory %s%s: %m", strempty(root), BOOTLIBDIR);
++        if (r >= 0) {
++                r = dir_has_boot_loader(d, path, arch);
++                if (r < 0)
++                        return r;
++
++                found_loader = r > 0;
++
++                /* In auto mode, also try the host if the image has no boot loader for us. Without a root
++                 * directory, the image is the host, there is nothing else to try then. */
++                from_image = found_loader || arg_install_source == ARG_INSTALL_SOURCE_IMAGE || !root;
++                if (!from_image)
++                        log_debug("No '%s' boot loader binary found in '%s' under '%s', trying the host.",
++                                  fn, path, strempty(root));
++        }
++
+         /* If we had a root directory to try, we didn't find it and we are in auto mode, retry on the host */
+-        if (r == -ENOENT && root && arg_install_source == ARG_INSTALL_SOURCE_AUTO)
++        if (!from_image) {
++                d = safe_closedir(d);
++                _cleanup_free_ char *image_path = TAKE_PTR(path);
++
+                 r = chase_and_opendir(BOOTLIBDIR, NULL, CHASE_PREFIX_ROOT|CHASE_PROHIBIT_SYMLINKS, &path, &d);
+-        if (r == -ENOENT && arg_graceful) {
+-                log_debug("Source directory does not exist, ignoring.");
+-                return 0;
++                if (r == -ENOENT && image_path) {
++                        /* The image's source directory lacks a suitable boot loader and the host has no
++                         * source directory at all: report the boot loader missing from the image. */
++                        if (graceful) {
++                                log_full(arg_quiet ? LOG_DEBUG : LOG_INFO,
++                                         "No '%s' boot loader binary found in '%s' under '%s', skipping.",
++                                         fn, image_path, strempty(root));
++                                return 0;
++                        }
++
++                        return log_error_errno(SYNTHETIC_ERRNO(ENOENT),
++                                               "No '%s' boot loader binary found in '%s' under '%s'.",
++                                               fn, image_path, strempty(root));
++                }
++                if (r == -ENOENT && graceful) {
++                        log_debug("Source directory does not exist, ignoring.");
++                        return 0;
++                }
++                if (r < 0)
++                        return log_error_errno(r, "Failed to open boot loader directory %s%s: %m", strempty(root), BOOTLIBDIR);
++
++                r = dir_has_boot_loader(d, path, arch);
++                if (r < 0)
++                        return r;
++
++                found_loader = r > 0;
+         }
+-        if (r < 0)
+-                return log_error_errno(r, "Failed to open boot loader directory %s%s: %m", strempty(root), BOOTLIBDIR);
+ 
+-        const char *suffix = strjoina(arch, ".efi");
+-        const char *suffix_signed = strjoina(arch, ".efi.signed");
++        /* An existing source directory without a suitable boot loader is no better than a missing one:
++         * don't claim success if there is nothing to install (#41312). Check this before copying anything,
++         * so that a failed installation doesn't leave other binaries behind in /EFI/systemd/, which would
++         * make systemd-boot look installed. */
++        if (!found_loader) {
++                if (graceful) {
++                        log_full(arg_quiet ? LOG_DEBUG : LOG_INFO,
++                                 "No '%s' boot loader binary found in '%s', skipping.", fn, path);
++                        return 0;
++                }
+ 
+-        FOREACH_DIRENT(de, d, return log_error_errno(errno, "Failed to read \"%s\": %m", path)) {
+-                int k;
++                return log_error_errno(SYNTHETIC_ERRNO(ENOENT),
++                                       "No '%s' boot loader binary found in '%s'.", fn, path);
++        }
+ 
+-                if (!endswith_no_case(de->d_name, suffix) && !endswith_no_case(de->d_name, suffix_signed))
+-                        continue;
++        rewinddir(d);
++
++        const char *suffix = strjoina(strempty(arch), ".efi");
++        const char *suffix_signed = strjoina(strempty(arch), ".efi.signed");
+ 
+-                /* skip the .efi file, if there's a .signed version of it */
+-                if (endswith_no_case(de->d_name, ".efi")) {
++        FOREACH_DIRENT(de, d, return log_error_errno(errno, "Failed to read \"%s\": %m", path)) {
++                if (endswith_no_case(de->d_name, suffix)) {
++                        /* skip the .efi file, if there's a .signed version of it */
+                         _cleanup_free_ const char *s = strjoin(de->d_name, ".signed");
+                         if (!s)
+                                 return log_oom();
+                         if (faccessat(dirfd(d), s, F_OK, 0) >= 0)
+                                 continue;
+-                }
++                } else if (!endswith_no_case(de->d_name, suffix_signed))
++                        continue;
+ 
+-                k = copy_one_file(esp_path, de->d_name, force);
++                r = copy_one_file(esp_path, de->d_name, from_image, force);
+                 /* Don't propagate an error code if no update necessary, installed version already equal or
+                  * newer version, or other boot loader in place. */
+-                if (arg_graceful && IN_SET(k, -ESTALE, -ESRCH))
++                if (graceful && IN_SET(r, -ESTALE, -ESRCH))
+                         continue;
+-                RET_GATHER(r, k);
++                RET_GATHER(ret, r);
+         }
+ 
+-        return r;
++        return ret;
+ }
+ 
+ static int install_loader_config(const char *esp_path) {
+@@ -786,7 +882,7 @@ int verb_install(int argc, char *argv[], void *userdata) {
+                                 return r;
+                 }
+ 
+-                r = install_binaries(arg_esp_path, arch, install);
++                r = install_binaries(arg_esp_path, arch, install, graceful);
+                 if (r < 0)
+                         return r;
+ 
+diff --git a/test/meson.build b/test/meson.build
+index b47fa612..cdd24371 100644
+--- a/test/meson.build
++++ b/test/meson.build
+@@ -144,6 +144,14 @@ if want_tests != 'false' and conf.get('HAVE_BLKID') == 1
+              args : exe.full_path(),
+              depends : exe,
+              suite : 'boot')
++
++        test('test-bootctl-install',
++             find_program('test-bootctl-install.sh'),
++             args : [exe.full_path(),
++                     bootlibdir,
++                     efi_arch],
++             depends : exe,
++             suite : 'boot')
+ endif
+ 
+ ############################################################
+diff --git a/test/test-bootctl-install.sh b/test/test-bootctl-install.sh
+new file mode 100755
+index 00000000..38ab1e15
+--- /dev/null
++++ b/test/test-bootctl-install.sh
+@@ -0,0 +1,200 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: LGPL-2.1-or-later
++#
++# Offline tests for "bootctl install" and "bootctl update" on a temporary root directory, whose /boot/ is a
++# plain directory used as ESP. EFI variables are never touched.
++#
++# The boot loader "binaries" used here are plain text files, not PE images. "install" copies them as they
++# are, which suffices to check what gets installed. As they carry no version information, "update" refuses
++# to put them in place of an installed boot loader (get_file_version() fails with -ESRCH), hence version
++# comparisons are not covered here.
++#
++# Arguments: the bootctl binary, the directory it installs boot loaders from (BOOTLIBDIR), and the
++# EFI architecture the boot loader binaries are built for.
++set -eux
++set -o pipefail
++
++bootctl="${1:?}"
++BOOTLIBDIR="${2:?}"
++ARCH="${3:-}"
++
++if [[ -z "$ARCH" ]]; then
++    echo "No EFI architecture known for this system, skipping tests" >&2
++    exit 77
++fi
++if [[ "$ARCH" == aa64 ]]; then
++    OTHER_ARCH=x64
++else
++    OTHER_ARCH=aa64
++fi
++
++WORKDIR="$(mktemp -d -t test-bootctl-install.XXXXXX)"
++trap 'rm -rf "$WORKDIR"' EXIT
++LOG="$WORKDIR/bootctl.log"
++ROOT_COUNT=0
++
++new_root() {
++    # A fresh root with an empty boot loader source directory, an empty ESP, and a machine ID to derive
++    # the boot entry token from
++    ROOT_COUNT=$((ROOT_COUNT + 1))
++    ROOT="$WORKDIR/root$ROOT_COUNT"
++    SRC="$ROOT$BOOTLIBDIR"
++    ESP="$ROOT/boot"
++    mkdir -p "$SRC" "$ESP" "$ROOT/etc"
++    echo 0123456789abcdef0123456789abcdef >"$ROOT/etc/machine-id"
++}
++
++make_loader() {
++    # Plain text instead of a PE binary, hence without version information. The tag tells files apart.
++    printf 'Not really systemd-boot (%s)\n' "${2:?}" >"${1:?}"
++}
++
++run_bootctl() {
++    local rc=0
++
++    # Use the ESP as $BOOT too, never touch EFI variables
++    env -u KERNEL_INSTALL_CONF_ROOT \
++        SYSTEMD_ESP_PATH=/boot \
++        SYSTEMD_XBOOTLDR_PATH=/boot \
++        SYSTEMD_LOG_TARGET=console \
++        "$bootctl" --root="$ROOT" --install-source=image --no-variables "$@" 2>"$LOG" || rc=$?
++    cat "$LOG" >&2
++    return "$rc"
++}
++
++check_no_loader() {
++    # "install" must fail because there is no boot loader to install, without installing one, or anything
++    # else that would make it look installed
++    (! run_bootctl "$@" install)
++    grep -F "No 'systemd-boot" "$LOG" >/dev/null
++    test ! -e "$ESP/EFI/systemd/systemd-boot$ARCH.efi"
++    test ! -e "$ESP/EFI/BOOT/BOOT${ARCH^^}.EFI"
++    (! run_bootctl is-installed >"$WORKDIR/is-installed")
++    grep -Fx no "$WORKDIR/is-installed" >/dev/null
++}
++
++check_installed() {
++    # $1 is installed as systemd-boot and as the default boot loader for architecture $2
++    cmp "${1:?}" "$ESP/EFI/systemd/systemd-boot${2:?}.efi"
++    cmp "$1" "$ESP/EFI/BOOT/BOOT${2^^}.EFI"
++}
++
++# A missing source directory has always been refused. Also check that this is where bootctl looks for boot
++# loaders, i.e. that the directory we were passed is right, as the tests below are meaningless otherwise.
++new_root
++rmdir "$SRC"
++(! run_bootctl install)
++grep -F "$BOOTLIBDIR" "$LOG" >/dev/null
++
++# https://github.com/systemd/systemd/issues/41312: the source directory exists, but has no boot loader
++# for the local architecture
++new_root
++check_no_loader
++
++new_root
++echo "Nothing to see here." >"$SRC/README"
++check_no_loader
++
++new_root
++echo "Not a boot loader." >"$SRC/other$ARCH.efi"
++check_no_loader
++
++new_root
++echo stub >"$SRC/linux$ARCH.efi.stub"
++echo addon >"$SRC/addon$ARCH.efi.stub"
++check_no_loader
++check_no_loader --all-architectures
++
++# Neither is a binary whose name merely starts with "systemd-boot" (it is not what becomes BOOT<ARCH>.EFI)
++new_root
++make_loader "$SRC/systemd-boot-extra$ARCH.efi" lookalike
++check_no_loader
++
++new_root
++make_loader "$SRC/systemd-boot$OTHER_ARCH.efi" other-arch
++check_no_loader
++# ... which is fine when installing for all architectures
++run_bootctl --all-architectures install
++check_installed "$SRC/systemd-boot$OTHER_ARCH.efi" "$OTHER_ARCH"
++
++# --graceful does not apply to "install" (unless running in a chroot)
++new_root
++check_no_loader --graceful
++
++# A failed "install" leaves an existing installation alone, and does not add other binaries to it
++new_root
++make_loader "$SRC/systemd-boot$ARCH.efi" kept
++run_bootctl install
++mv "$SRC/systemd-boot$ARCH.efi" "$WORKDIR/kept.efi"
++echo "Not a boot loader." >"$SRC/other$ARCH.efi"
++(! run_bootctl install)
++grep -F "No 'systemd-boot$ARCH.efi'" "$LOG" >/dev/null
++check_installed "$WORKDIR/kept.efi" "$ARCH"
++test ! -e "$ESP/EFI/systemd/other$ARCH.efi"
++
++# With the boot loader present, failing to copy another binary still fails the installation
++new_root
++make_loader "$SRC/systemd-boot$ARCH.efi" loader
++mkdir "$SRC/other$ARCH.efi"
++(! run_bootctl install)
++grep -F "other$ARCH.efi" "$LOG" >/dev/null
++
++# Unsigned boot loader, UKI stubs are not installed
++new_root
++make_loader "$SRC/systemd-boot$ARCH.efi" unsigned
++echo stub >"$SRC/linux$ARCH.efi.stub"
++run_bootctl install
++check_installed "$SRC/systemd-boot$ARCH.efi" "$ARCH"
++test ! -e "$ESP/EFI/systemd/linux$ARCH.efi.stub"
++
++# Signed boot loader, installed without the .signed suffix
++new_root
++make_loader "$SRC/systemd-boot$ARCH.efi.signed" signed
++run_bootctl install
++check_installed "$SRC/systemd-boot$ARCH.efi.signed" "$ARCH"
++test ! -e "$ESP/EFI/systemd/systemd-boot$ARCH.efi.signed"
++
++# The signed boot loader is preferred over the unsigned one
++new_root
++make_loader "$SRC/systemd-boot$ARCH.efi" unsigned
++make_loader "$SRC/systemd-boot$ARCH.efi.signed" signed
++run_bootctl install
++check_installed "$SRC/systemd-boot$ARCH.efi.signed" "$ARCH"
++
++# With --install-source=auto, the image's boot loader is used if it has one. (Falling back to the host's
++# boot loader directory otherwise can't be tested here without depending on the host.)
++new_root
++make_loader "$SRC/systemd-boot$ARCH.efi" image
++run_bootctl --install-source=auto install
++check_installed "$SRC/systemd-boot$ARCH.efi" "$ARCH"
++
++# "update" does nothing if systemd-boot is not installed, and in particular does not complain about the
++# empty source directory
++new_root
++run_bootctl update
++test ! -e "$ESP/EFI"
++
++new_root
++make_loader "$SRC/systemd-boot$ARCH.efi" installed
++run_bootctl install
++cp "$SRC/systemd-boot$ARCH.efi" "$WORKDIR/installed.efi"
++
++# "update" without a boot loader to update to fails, except with --graceful
++rm "$SRC/systemd-boot$ARCH.efi"
++(! run_bootctl update)
++grep -F "No 'systemd-boot$ARCH.efi'" "$LOG" >/dev/null
++run_bootctl --graceful update
++grep -F "No 'systemd-boot$ARCH.efi' boot loader binary found" "$LOG" >/dev/null
++check_installed "$WORKDIR/installed.efi" "$ARCH"
++
++# "update" does not put a boot loader without version information (like all of them here) in place of an
++# installed one, as there is no version to compare (-ESRCH). That is an error, except with --graceful,
++# but in neither case one about a missing boot loader: it was found after all.
++make_loader "$SRC/systemd-boot$ARCH.efi" unversioned
++(! run_bootctl update)
++grep -F "does not carry version information" "$LOG" >/dev/null
++(! grep -F "No 'systemd-boot" "$LOG" >/dev/null)
++run_bootctl --graceful update
++(! grep -F "No 'systemd-boot" "$LOG" >/dev/null)
++check_installed "$WORKDIR/installed.efi" "$ARCH"
++

@@ -1,0 +1,27 @@
+From a4c6baea3ee969c680c5ef4f970b33946a3cef5b Mon Sep 17 00:00:00 2001
+From: Lennart Poettering <lennart@poettering.net>
+Date: Fri, 4 Dec 2026 19:14:28 +0100
+Subject: [PATCH] coredump: don't grant core dump access to container or
+ foreign UIDs
+
+UIDs from the container and foreign ranges are not stable: they are
+allocated to different payloads over time. Hence, don't add an ACL entry
+for them to stored core dumps, matching what journald does when deciding
+whether to create per-user journal files.
+
+diff --git a/src/coredump/coredump.c b/src/coredump/coredump.c
+index 32c17664..239b1b08 100644
+--- a/src/coredump/coredump.c
++++ b/src/coredump/coredump.c
+@@ -219,7 +219,10 @@ static int fix_acl(int fd, uid_t uid, bool allow_user) {
+         if (!allow_user)
+                 return 0;
+ 
+-        if (uid_is_system(uid) || uid_is_dynamic(uid) || uid == UID_NOBODY)
++        /* Never grant access to UIDs whose owner might change over time (or that are shared by many
++         * different payloads), such as dynamic users, container UIDs or foreign UIDs. These are the same
++         * UIDs journald won't create per-user journal files for. */
++        if (uid_for_system_journal(uid))
+                 return 0;
+ 
+         /* Make sure normal users can read (but not write or delete) their own coredumps */

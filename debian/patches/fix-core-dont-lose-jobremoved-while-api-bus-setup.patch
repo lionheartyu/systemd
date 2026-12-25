@@ -1,0 +1,110 @@
+From 2f61a123853bc2ef035ef9be5ac2cf987d3973f2 Mon Sep 17 00:00:00 2001
+From: Chris Down <chris@chrisdown.name>
+Date: Thu, 29 Oct 2026 19:08:22 +0800
+Subject: [PATCH] core: Don't lose JobRemoved while the API bus is being set up
+
+Since 1166f4472d76 ("core/dbus: do not block the manager on GetId during
+bus (re-)connection"), we only request our name on the API bus once the
+reply to GetId() comes in. Bus clients match JobRemoved on that name, so
+if a job finishes in the meantime, for example right after a
+daemon-reexec while the bus daemon is slow to answer, whoever waits for
+it over the bus never hears about it. As it is now, "systemctl start"
+just hangs forever when it goes through the bus daemon, and so does
+anything else waiting for a job that way.
+
+Nobody is tracked on the API bus until then either, so we don't even
+send the signal there.
+
+Let's hold JobRemoved back until the API bus is set up, if anybody might
+want it by then. The job is gone by that point, so keep its ID, unit and
+result instead. That also lets us serialise them, since we may well be
+reexecuted again before the bus daemon gets around to answering.
+
+If the connection goes away before it's set up, the subscribers are kept
+for the next one, so keep the signals for them as well. Nothing else
+bounds how many of them we hold if the bus daemon never answers, so stop
+at 1024.
+
+The change signal of the unit waits in the D-Bus queue until then. Send
+it before the held JobRemoved, so that clients on the API bus still see
+the unit change first, like everybody else does.
+
+[v255 backport note: this tree has neither the Manager.api_bus_ready field nor the
+asynchronous GetId()-based API bus setup introduced by upstream commit 1166f4472d76
+(PR #42981), and it has no varlink unit change signals
+(varlink_unit_send_change_signal). Hence the "API bus is ready" checks are expressed
+as sd_bus_is_ready() and the held back signals are flushed from the reply to the
+asynchronous RequestName() call (bus_request_name_reply()) as well as from
+bus_init_api() when the connection is already up, instead of from
+api_bus_instance_id_reply(). The hunk that drops the held signals when the bus
+instance changed is dropped together with the GetId() instance ID comparison, which
+does not exist here; bus_done_api() keeps the signals for the next connection, as
+intended upstream. Subscribers are serialized as "subscribed" items collected in
+Manager.deserialized_subscribed here, so hold_removed_signal() checks that list in
+addition to the m->subscribed bus track.]
+
+Index: systemd/src/core/dbus-job.c
+===================================================================
+--- systemd.orig/src/core/dbus-job.c	2026-12-24 21:33:58.366919027 +0800
++++ systemd/src/core/dbus-job.c	2026-12-24 21:38:58.142928656 +0800
+@@ -338,12 +338,14 @@
+ static int hold_removed_signal(Job *j) {
+         assert(j);
+ 
+-        /* While the API bus is still connecting we don't own our name on it yet and nobody is tracked on it,
+-         * so nothing is sent there, see bus_request_name_reply(). Keep the signal until then if anybody might
+-         * want it by then: the clients of the job or the subscribers that we're yet to track again. */
++        /* While the API bus is being set up we don't own our name on it and nobody is tracked on it, so
++         * nothing is sent there. Keep the signal until then if anybody might want it by then: the clients
++         * of the job or the subscribers that we're yet to track again. */
+         if (!j->manager->api_bus || sd_bus_is_ready(j->manager->api_bus) > 0)
+                 return 0;
+-        if (strv_isempty(j->deserialized_clients) && strv_isempty(j->manager->deserialized_subscribed))
++        if (strv_isempty(j->deserialized_clients) &&
++            sd_bus_track_count(j->manager->subscribed) == 0 &&
++            strv_isempty(j->manager->deserialized_subscribed))
+                 return 0;
+ 
+         return held_job_removed_add(j->manager, j->id, j->unit->id, j->result);
+Index: systemd/src/core/dbus.c
+===================================================================
+--- systemd.orig/src/core/dbus.c	2026-12-24 21:33:58.366919027 +0800
++++ systemd/src/core/dbus.c	2026-12-24 21:38:08.922123074 +0800
+@@ -816,10 +816,13 @@
+ static int bus_request_name_reply(sd_bus_message *reply, void *userdata, sd_bus_error *reterr_error) {
+         Manager *m = userdata;
+         const sd_bus_error *e;
++        sd_bus *bus;
+ 
+         assert(reply);
+         assert(m);
+ 
++        bus = sd_bus_message_get_bus(reply);
++
+         e = sd_bus_message_get_error(reply);
+         if (e)
+                 log_debug_errno(sd_bus_error_get_errno(e),
+@@ -831,8 +834,10 @@
+         bus_coldplug_deferred_tracks(m);
+ 
+         /* Our name is requested now, so these can go out. Do so after tracking the clients again, since the
+-         * change signals of the units are only sent if somebody is tracked. */
+-        bus_job_send_held_removed_signals(m, sd_bus_message_get_bus(reply));
++         * change signals of the units are only sent if somebody is tracked. Note that in contrast to
++         * upstream we cannot rely on this reply coming from the current API bus, hence check it. */
++        if (bus && m->api_bus == bus)
++                bus_job_send_held_removed_signals(m, bus);
+ 
+         return 0;
+ }
+@@ -923,6 +928,11 @@
+ 
+         m->api_bus = TAKE_PTR(bus);
+ 
++        /* If the connection is already up (for example when this is the system bus we have reused), we
++         * don't have to wait for the name request reply, hence let the held back signals go out now. */
++        if (sd_bus_is_ready(m->api_bus) > 0)
++                bus_job_send_held_removed_signals(m, m->api_bus);
++
+         return 0;
+ }

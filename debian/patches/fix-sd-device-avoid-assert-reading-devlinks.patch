@@ -1,0 +1,149 @@
+From 3b21004b1d62be0fdb076a8eaa08e9e486b6677c Mon Sep 17 00:00:00 2001
+From: Luca Boccassi <luca.boccassi@gmail.com>
+Date: Wed, 23 Dec 2026 14:50:27 +0000
+Subject: [PATCH] sd-device: avoid assert when reading devlinks
+
+Prepending /dev/ to an oversized S: entry with strjoina() trips the
+ALLOCA_MAX assertion before the path is validated. Check that the path
+is relative and fits with the /dev/ prefix, then let device_add_devlink()
+add the prefix.
+
+Fixes https://github.com/systemd/systemd/issues/45576
+
+[v255 backport note: v255's src/libsystemd/sd-device/test-sd-device.c still
+ uses assert_se() instead of the later ASSERT_OK()/ASSERT_ERROR() macros, and
+ its include block is still split into system and project groups, so the new
+ TEST(device_read_db_devlinks) is written in the assert_se() style and the
+ extra headers (<limits.h>, <stdio.h>, "alloc-util.h", "memfd-util.h",
+ "set.h") are inserted in the pre-clang-format layout. mangle_devname() also
+ gained an earlier path_is_normalized() check from the already backported
+ commit 0022639611b2d75acde29e829288648d99e28563, which makes the additional
+ path_is_valid(q) check only relevant for the "/dev/" prefix overflow, so the
+ hunk still applies unchanged.]
+
+---
+diff --git a/src/libsystemd/sd-device/sd-device.c b/src/libsystemd/sd-device/sd-device.c
+--- a/src/libsystemd/sd-device/sd-device.c
++++ b/src/libsystemd/sd-device/sd-device.c
+@@ -573,7 +573,7 @@ int device_set_ifindex(sd_device *device
+ }
+ 
+ static int mangle_devname(const char *p, char **ret) {
+-        char *q;
++        _cleanup_free_ char *q = NULL;
+ 
+         assert(p);
+         assert(ret);
+@@ -594,7 +594,10 @@ static int mangle_devname(const char *p,
+         if (!q)
+                 return -ENOMEM;
+ 
+-        *ret = q;
++        if (!path_is_valid(q))
++                return -EINVAL;
++
++        *ret = TAKE_PTR(q);
+         return 0;
+ }
+ 
+@@ -1602,12 +1605,13 @@ static int handle_db_line(sd_device *dev
+         case 'Q': /* Current tag */
+                 return device_add_tag(device, value, key == 'Q');
+ 
+-        case 'S': {
+-                const char *path;
++        case 'S':
++                /* The database stores relative paths. device_add_devlink() prepends "/dev/". */
++                if (path_is_absolute(value))
++                        return -EINVAL;
++
++                return device_add_devlink(device, value);
+ 
+-                path = strjoina("/dev/", value);
+-                return device_add_devlink(device, path);
+-        }
+         case 'E':
+                 return device_add_property_internal_from_string(device, value);
+ 
+@@ -1697,7 +1701,7 @@ int device_get_device_id(sd_device *devi
+ 
+ int device_read_db_internal_filename(sd_device *device, const char *filename) {
+         _cleanup_free_ char *db = NULL;
+-        const char *value;
++        const char *value = NULL; /* Avoid a false -Wmaybe-uninitialized warning */
+         size_t db_len;
+         char key = '\0';  /* Unnecessary initialization to appease gcc-12.0.0-0.4.fc36 */
+         int r;
+diff --git a/src/libsystemd/sd-device/test-sd-device.c b/src/libsystemd/sd-device/test-sd-device.c
+--- a/src/libsystemd/sd-device/test-sd-device.c
++++ b/src/libsystemd/sd-device/test-sd-device.c
+@@ -2,8 +2,11 @@
+ 
+ #include <ctype.h>
+ #include <fcntl.h>
++#include <limits.h>
++#include <stdio.h>
+ #include <unistd.h>
+ 
++#include "alloc-util.h"
+ #include "device-enumerator-private.h"
+ #include "device-internal.h"
+ #include "device-private.h"
+@@ -11,9 +14,11 @@
+ #include "errno-util.h"
+ #include "fd-util.h"
+ #include "hashmap.h"
++#include "memfd-util.h"
+ #include "nulstr-util.h"
+ #include "path-util.h"
+ #include "rm-rf.h"
++#include "set.h"
+ #include "stat-util.h"
+ #include "string-util.h"
+ #include "tests.h"
+@@ -628,6 +633,45 @@ TEST(device_add_devlink) {
+         assert_se(device_add_devlink(device, "/dev/") == -EINVAL);
+ }
+ 
++TEST(device_read_db_devlinks) {
++        _cleanup_(sd_device_unrefp) sd_device *device = NULL;
++        _cleanup_free_ char *absolute = NULL;
++        _cleanup_close_ int fd = memfd_new("test-sd-device");
++        char relative[PATH_MAX - STRLEN("/dev/") + 1];
++
++        assert_se(fd >= 0);
++
++        /* The longest accepted relative path and the first rejected one both use valid components. */
++        for (size_t i = 0; i < sizeof(relative) - 1; i++)
++                relative[i] = i % (NAME_MAX + 1) == NAME_MAX ? '/' : 'a';
++        relative[sizeof(relative) - 2] = '\0';
++        assert_se(path_is_normalized(relative));
++        assert_se(absolute = path_join("/dev/", relative));
++        assert_se(strlen(absolute) == (size_t) PATH_MAX - 1);
++
++        /* Prepending "/dev/" on the stack used to hit ALLOCA_MAX before validating the path. */
++        assert_se(dprintf(fd, "S:%0*d\nS:%sa\nS:%s\nS:/dev/absolute\nS:disk/by-id/test\n",
++                          (int) ALLOCA_MAX, 0, relative, relative) >= 0);
++
++        assert_se(device_new_aux(&device) >= 0);
++        assert_se(device_read_db_internal_filename(device, FORMAT_PROC_FD_PATH(fd)) >= 0);
++        assert_se(set_size(device->devlinks) == 2U);
++        assert_se(device_has_devlink(device, absolute));
++        assert_se(device_has_devlink(device, "/dev/disk/by-id/test"));
++
++        assert_se(device_remove_devlink(device, relative) > 0);
++        assert_se(device_add_devlink(device, relative) > 0);
++        assert_se(device_set_devname(device, relative) >= 0);
++        assert_se(streq(device->devname, absolute));
++
++        relative[sizeof(relative) - 2] = 'a';
++        relative[sizeof(relative) - 1] = '\0';
++        assert_se(path_is_normalized(relative));
++        assert_se(device_add_devlink(device, relative) == -EINVAL);
++        assert_se(device_remove_devlink(device, relative) == -EINVAL);
++        assert_se(device_set_devname(device, relative) == -EINVAL);
++}
++
+ TEST(sd_device_new_from_path) {
+         _cleanup_(sd_device_enumerator_unrefp) sd_device_enumerator *e = NULL;
+         _cleanup_(rm_rf_physical_and_freep) char *tmpdir = NULL;

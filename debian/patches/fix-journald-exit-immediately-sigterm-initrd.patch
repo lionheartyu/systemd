@@ -1,0 +1,177 @@
+From 23be4a0c871e05f02224e5d9a94393e9944b03df Mon Sep 17 00:00:00 2001
+From: Yu Watanabe <watanabe.yu+github@gmail.com>
+Date: Wed, 2 Dec 2026 06:30:44 +0900
+Subject: [PATCH] journald: exit immediately on SIGTERM in initrd
+
+On switching root, PID 1 sends SIGTERM to the remaining processes in the
+initrd and switches root without waiting for them to exit. Since
+19252b254861d8c9b56e2acaeb182812c8f07e52, journald processes pending
+messages before exiting, with a 10s timeout. When many messages are
+queued, e.g. many debug logs from udev, journald keeps running for up
+to 10s after switching root. In the meantime, PID 1 refuses to start the
+new journald instance in the host, and messages from the host are
+processed by the old instance.
+
+This is especially problematic on old kernels that do not support
+pivot_root() from the initrd. There, the old instance stays in the old
+root, which is being destroyed. It cannot open journal files there, so
+messages sent from the host are lost. Also, the states of stdout streams
+are saved in the old root, so the new instance cannot restore them and
+closes the streams.
+
+Messages left in the sockets will be processed by the new instance, so
+there is no need to process them in the initrd. Let's exit immediately
+on SIGTERM when running in the initrd. Before exiting, pass the stdout
+streams not stored in PID 1 yet, as they would be closed otherwise.
+
+Follow-up for 19252b254861d8c9b56e2acaeb182812c8f07e52.
+
+[v255 backport note: v255.2 sources differ from the upstream version this
+commit was written against, the following adaptations were applied]
+ - Upstream renamed the journald primary object from Server to Manager and
+   moved it into src/journal/journald-manager.c; v255.2 still has
+   src/journal/journald-server.c with the Server type, so all hunks were
+   rebased onto that file and Manager was rewritten as Server
+   (manager_should_exit_immediately() -> server_should_exit_immediately(),
+   manager_flush_stream_notify_queue() -> server_flush_stream_notify_queue()).
+ - v255.2 has no send_one_fd_iov() in stdout_stream_send_notify(); it uses a
+   plain sendmsg() returning -1/errno. The function now returns -EAGAIN on
+   EAGAIN (keeping the stream queued), s->fdstore on success and 0 on other
+   failures, matching the upstream return contract.
+
+--- a/src/journal/journald-server.c
++++ b/src/journal/journald-server.c
+@@ -1642,13 +1642,57 @@
+         return 0;
+ }
+ 
++static bool server_should_exit_immediately(Server *s, const struct signalfd_siginfo *si) {
++        assert(s);
++        assert(si);
++
++        /* The sockets of a namespaced instance are stopped together with the instance, hence nobody would
++         * process the queued messages after we exit. Let's process them before exiting. */
++        if (s->namespace)
++                return false;
++
++        /* In the initrd, PID 1 sends SIGTERM right before switching root, without waiting for us to exit.
++         * If we continued to process pending messages, PID 1 would refuse to start the new instance in the
++         * host until we exit, and messages from the host would be processed by us. This is especially
++         * problematic on old kernels that do not support pivot_root() from the initrd, as we would stay in
++         * the old root, which is being destroyed, and the messages would be lost. Hence, exit immediately
++         * without reading anything more. The messages that are still queued in the sockets will be
++         * processed by the new instance. */
++        if (!in_initrd())
++                return false;
++
++        /* If the signal is not sent by PID 1, e.g. by an administrator, we are not switching root. Let's
++         * process the queued messages before exiting. */
++        if (si->ssi_pid != 1)
++                return false;
++
++        /* Even if the sender PID is 1, it may be systemd-shutdown, which also sends SIGTERM on shutdown
++         * from the initrd and waits for us to exit. As there is no new instance in that case, let's process
++         * the queued messages before exiting. If the root has been already switched, reading the
++         * executable of PID 1 may fail. Then, the sender is not systemd-shutdown, hence let's exit
++         * immediately. */
++        _cleanup_free_ char *exe = NULL;
++        if (get_process_exe(1, &exe) < 0)
++                return true;
++
++        return !path_equal(exe, SYSTEMD_SHUTDOWN_BINARY_PATH);
++}
++
+ static int dispatch_sigterm(sd_event_source *es, const struct signalfd_siginfo *si, void *userdata) {
+         _cleanup_(sd_event_source_disable_unrefp) sd_event_source *news = NULL;
+         Server *s = ASSERT_PTR(userdata);
+         int r;
+ 
++        assert(si);
++
+         log_received_signal(LOG_INFO, si);
+ 
++        if (server_should_exit_immediately(s, si)) {
++                /* Pass the streams not stored in PID 1 yet, otherwise they would be closed on exit. */
++                (void) server_flush_stream_notify_queue(s);
++                return sd_event_exit(s->event, /* code= */ 0);
++        }
++
+         (void) sd_event_source_set_enabled(es, SD_EVENT_OFF); /* Make sure this handler is called at most once */
+ 
+         /* So on one hand we want to ensure that SIGTERMs are definitely handled in appropriate, bounded
+@@ -2097,7 +2141,7 @@
+ 
+         } else if (s->stdout_streams_notify_queue)
+                 /* Dispatch one stream notification event */
+-                stdout_stream_send_notify(s->stdout_streams_notify_queue);
++                (void) stdout_stream_send_notify(s->stdout_streams_notify_queue);
+ 
+         /* Leave us enabled if there's still more to do. */
+         if (s->send_watchdog || s->stdout_streams_notify_queue)
+--- a/src/journal/journald-stream.c
++++ b/src/journal/journald-stream.c
+@@ -1036,7 +1036,7 @@
+         return 0;
+ }
+ 
+-void stdout_stream_send_notify(StdoutStream *s) {
++int stdout_stream_send_notify(StdoutStream *s) {
+         struct iovec iovec = {
+                 .iov_base = (char*) "FDSTORE=1",
+                 .iov_len = STRLEN("FDSTORE=1"),
+@@ -1054,8 +1054,9 @@
+         assert(s->server);
+         assert(s->server->notify_fd >= 0);
+ 
+-        /* Store the connection fd in PID 1, so that we get it passed
+-         * in again on next start */
++        /* Store the connection fd in PID 1, so that we get it passed in again on next start. Returns -EAGAIN
++         * if the socket is not writable (the stream is kept in the queue), 1 on success, 0 on other
++         * failures. */
+ 
+         msghdr.msg_controllen = CMSG_SPACE(sizeof(int));
+         msghdr.msg_control = alloca0(msghdr.msg_controllen);
+@@ -1070,7 +1071,7 @@
+         l = sendmsg(s->server->notify_fd, &msghdr, MSG_DONTWAIT|MSG_NOSIGNAL);
+         if (l < 0) {
+                 if (errno == EAGAIN)
+-                        return;
++                        return -EAGAIN;
+ 
+                 log_error_errno(errno, "Failed to send stream file descriptor to service manager: %m");
+         } else {
+@@ -1081,4 +1082,25 @@
+         LIST_REMOVE(stdout_stream_notify_queue, s->server->stdout_streams_notify_queue, s);
+         s->in_notify_queue = false;
+ 
++        return s->fdstore;
++}
++
++int server_flush_stream_notify_queue(Server *s) {
++        int r;
++
++        assert(s);
++
++        /* Pass the fds of all queued streams to PID 1 now, without waiting for the notification socket
++         * to become writable. This is best effort: give up when the socket is not writable. */
++
++        if (s->notify_fd < 0)
++                return -ENOTCONN;
++
++        while (s->stdout_streams_notify_queue) {
++                r = stdout_stream_send_notify(s->stdout_streams_notify_queue);
++                if (r < 0)
++                        return r;
++        }
++
++        return 0;
+ }
+--- a/src/journal/journald-stream.h
++++ b/src/journal/journald-stream.h
+@@ -12,4 +12,5 @@
+ StdoutStream* stdout_stream_free(StdoutStream *s);
+ int stdout_stream_install(Server *s, int fd, StdoutStream **ret);
+ void stdout_stream_destroy(StdoutStream *s);
+-void stdout_stream_send_notify(StdoutStream *s);
++int stdout_stream_send_notify(StdoutStream *s);
++int server_flush_stream_notify_queue(Server *s);

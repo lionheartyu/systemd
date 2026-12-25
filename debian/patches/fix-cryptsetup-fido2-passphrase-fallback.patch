@@ -1,0 +1,63 @@
+From c56e558c7e853a58baef02bb4432e4751bffe5e2 Mon Sep 17 00:00:00 2001
+From: Alberto Planas <aplanas@suse.com>
+Date: Tue, 10 Nov 2026 11:45:53 +0100
+Subject: [PATCH] cryptsetup: fall back to the passphrase when no FIDO2 token
+ is enrolled
+
+When the token plugins are not used, acquire_fido2_key_auto() fails with
+ENXIO if the volume has no FIDO2 token, and systemd-cryptsetup gives up
+instead of trying the next unlock method. The plugin path already turns
+this case into a fallback.
+
+This matters for /etc/crypttab lines with both tpm2-device= and
+fido2-device=, which is how the token of a TPM2+FIDO2 slot is selected:
+if the TPM2 unlock fails, the volume could not be unlocked with the
+passphrase anymore.
+
+Map ENXIO to EAGAIN like the plugin path does, and only log the missing
+token data at debug level in acquire_fido2_key_auto(), leaving it to the
+callers to report an error. systemd-cryptenroll still does.
+
+Index: repo/src/cryptenroll/cryptenroll-fido2.c
+===================================================================
+--- repo.orig/src/cryptenroll/cryptenroll-fido2.c
++++ repo/src/cryptenroll/cryptenroll-fido2.c
+@@ -39,6 +39,8 @@
+                         ASK_PASSWORD_PUSH_CACHE|ASK_PASSWORD_ACCEPT_CACHED);
+         if (r == -EAGAIN)
+                 return log_error_errno(r, "FIDO2 token does not exist, or UV is blocked. Please try again.");
++        if (r == -ENXIO)
++                return log_error_errno(r, "No valid FIDO2 token data found.");
+         if (r < 0)
+                 return r;
+ 
+Index: repo/src/cryptsetup/cryptsetup.c
+===================================================================
+--- repo.orig/src/cryptsetup/cryptsetup.c
++++ repo/src/cryptsetup/cryptsetup.c
+@@ -1347,6 +1347,10 @@
+                                                 arg_ask_password_flags);
+                         if (r >= 0)
+                                 break;
++                        if (r == -ENXIO && !arg_fido2_cid)
++                                /* Same as the plugin path above: the volume has no FIDO2 token enrolled */
++                                return log_debug_errno(SYNTHETIC_ERRNO(EAGAIN),
++                                                       "No FIDO2 token enrolled, falling back to traditional unlocking.");
+                 }
+ 
+                 if (r != -EAGAIN) /* EAGAIN means: token not found */
+Index: repo/src/shared/cryptsetup-fido2.c
+===================================================================
+--- repo.orig/src/shared/cryptsetup-fido2.c
++++ repo/src/shared/cryptsetup-fido2.c
+@@ -262,8 +262,8 @@
+                         break;
+         }
+ 
+-        if (!cid)
+-                return log_error_errno(SYNTHETIC_ERRNO(ENXIO),
++        if (!cid) /* Callers decide whether this is an error, or whether they fall back to something else */
++                return log_debug_errno(SYNTHETIC_ERRNO(ENXIO),
+                                        "No valid FIDO2 token data found.");
+ 
+         if (ret == -EAGAIN) /* fido2 device does not exist, or UV is blocked; caller will prompt for retry */

@@ -1,0 +1,45 @@
+From 1e0800dc2347b5556403a26f15816a43cc849b07 Mon Sep 17 00:00:00 2001
+From: Yu Watanabe <watanabe.yu+github@gmail.com>
+Date: Sat, 28 Nov 2026 01:10:20 +0900
+Subject: [PATCH] sysctl: support ';' comments again
+
+sysctl.d(5) documents that both '#' and ';' may be used as comment
+markers. However, since the parser was ported to the shared
+conf_file_read(), only '#' comments are dropped, and lines starting
+with ';' are now rejected as invalid assignments, causing
+systemd-sysctl to fail.
+
+Enable CONF_FILE_READ_SEMICOLON_COMMENTS in systemd-sysctl.
+
+Fixes a regression caused by 483de0e76b2a21cc12b9923a5f51e3974246b208.
+
+[v255 backport note: 255.2 has not been ported to the shared
+conf_file_read() yet - parse_file() still uses its own line based parser
+and skips every line starting with a character from COMMENTS ("#;"), so
+';' comments were never broken here and no source change is required.
+255.2 also provides neither conf_file_read()/ConfFileReadFlags nor the
+--inline/--save/stdin modes exercised by the upstream test, therefore
+only the regression test is backported and adapted to the monolithic
+test/units/testsuite-76.sh test case.]
+
+diff --git a/test/units/testsuite-76.sh b/test/units/testsuite-76.sh
+index 855d0ef1..571925b3 100755
+--- a/test/units/testsuite-76.sh
++++ b/test/units/testsuite-76.sh
+@@ -16,6 +16,16 @@ echo "-foo.foo=42" >/tmp/foo.conf
+ assert_rc 0 /usr/lib/systemd/systemd-sysctl /tmp/foo.conf
+ assert_rc 0 /usr/lib/systemd/systemd-sysctl --strict /tmp/foo.conf
+ 
++# ';' is also a comment marker. See sysctl.d(5).
++cat >/tmp/foo.conf <<EOF
++# comment
++; comment
++;foo.bar=42
++-foo.bar=42
++; not an assignment
++EOF
++assert_rc 0 /usr/lib/systemd/systemd-sysctl --strict /tmp/foo.conf
++
+ if ! systemd-detect-virt --quiet --container; then
+     ip link add hoge type dummy
+     udevadm wait /sys/class/net/hoge

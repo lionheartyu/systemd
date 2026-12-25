@@ -1,0 +1,422 @@
+From 7b513894f172dca82ea86a636df70101642c1321 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Wed, 2 Dec 2026 11:06:42 +0100
+Subject: [PATCH] cgroup-util: walk the cgroup tree by fd in
+ cg_kill_recursive()
+
+Currently, cg_kill_recursive() recurses on the C stack once per cgroup
+level, with no limit. For every cgroup it builds the full path with
+path_join(), and both cg_kill() (cgroup.procs) and
+cg_enumerate_subgroups() resolve that full path again from
+/sys/fs/cgroup. So a chain of d cgroups costs O(d^2) path lookups and
+O(d) stack frames. PID 1 calls this for unit cgroups, which can contain
+delegated subtrees whose depth the delegatee controls. Paths longer
+than PATH_MAX also make it fail with ENAMETOOLONG and leave the
+processes below alive.
+
+Instead, walk the subtree with an explicit stack. Like the recursion,
+each level holds a DIR of its cgroup and reads the subgroups as it
+goes. A cgroup is opened with O_PATH relative to its parent, its
+processes are read from cgroup.procs relative to that fd, and then it
+is reopened for reading its subgroups. So every cgroup costs a constant
+number of lookups. The path is only kept, in a single buffer, for the
+debug messages.
+
+The length of the paths no longer limits how deep the walk goes. So
+limit the depth explicitly to 2048 levels below the cgroup the walk
+starts at, which is about where the recursion ran into PATH_MAX.
+Subgroups below that are skipped with E2BIG, which fails the walk like
+ENAMETOOLONG did. With one DIR per level a delegated subtree can make
+PID 1 hold as many fds and as much memory as before, and no more.
+
+The order of operations stays the same: a cgroup's processes are
+signalled before its subgroups are read and visited. The return value
+is merged exactly like the recursion did it, including giving up on a
+cgroup with -ENOMEM when running out of memory.
+
+While at it, let cg_kill() open the cgroup once with O_PATH and open
+cgroup.procs relative to it for each pass, sharing the code with the
+recursive walk.
+
+[debian] Adaptation for 255.2 (Debian 3.0 quilt):
+ - 255.2 has no cg_path_open(); add a local cg_path_open_full() helper built on
+   cg_get_path() and xopenat() instead.
+ - 255.2 has no path_buffer_append(); use a local cg_path_buffer_append() helper
+   in cgroup-util.c so the sibling upstream commit is not pulled in.
+ - 255.2 keeps the cgroup.threads kludge in cg_kill() and the cg_kill_kernel_sigkill()
+   fast path plus CGROUP_REMOVE handling in cg_kill_recursive(). Factor the
+   per-cgroup logic into cg_kill_fd() so the iterative walk keeps both behaviours.
+
+diff --git a/src/basic/cgroup-util.c b/src/basic/cgroup-util.c
+index 18b16ecc..62dbf015 100644
+--- a/src/basic/cgroup-util.c
++++ b/src/basic/cgroup-util.c
+@@ -39,6 +39,45 @@
+ #include "user-util.h"
+ #include "xattr-util.h"
+ 
++static int cg_path_open_full(const char *path, int flags) {
++        _cleanup_free_ char *fs = NULL;
++        int r;
++
++        r = cg_get_path(SYSTEMD_CGROUP_CONTROLLER, path, NULL, &fs);
++        if (r < 0)
++                return r;
++
++        return xopenat(AT_FDCWD, fs, O_DIRECTORY|flags, /* xopen_flags= */ 0, /* mode= */ 0);
++}
++
++/* Like upstream's path_buffer_append(): append name at *len in place and update *len, so that a walk can
++ * extend and truncate a single path buffer instead of resolving the whole path for every entry. Kept local
++ * here as 255.2 has no such helper yet. */
++static int cg_path_buffer_append(char **buf, size_t *len, const char *name) {
++        bool slash;
++        size_t n;
++
++        assert(buf);
++        assert(len);
++        assert(*buf || *len == 0);
++        assert(name);
++
++        n = strlen(name);
++        slash = *len > 0 && (*buf)[*len - 1] != '/' && name[0] != '/';
++
++        if (!GREEDY_REALLOC(*buf, *len + slash + n + 1))
++                return -ENOMEM;
++
++        if (slash)
++                (*buf)[(*len)++] = '/';
++
++        memcpy(*buf + *len, name, n);
++        *len += n;
++        (*buf)[*len] = 0;
++
++        return 0;
++}
++
+ static int cg_enumerate_items(const char *controller, const char *path, FILE **ret, const char *item) {
+         _cleanup_free_ char *fs = NULL;
+         FILE *f;
+@@ -280,6 +319,7 @@ int cg_rmdir(const char *controller, const char *path) {
+ }
+ 
+ static int cg_kill_items(
++                int fd,
+                 const char *path,
+                 int sig,
+                 CGroupFlags flags,
+@@ -288,11 +328,14 @@ static int cg_kill_items(
+                 void *userdata,
+                 const char *item) {
+ 
+-        _cleanup_set_free_ Set *allocated_set = NULL;
+         bool done = false;
+         int r, ret = 0, ret_log_kill = 0;
+ 
++        assert(fd >= 0);
++        assert(path);
+         assert(sig >= 0);
++        assert(s);
++        assert(item);
+ 
+          /* Don't send SIGCONT twice. Also, SIGKILL always works even when process is suspended, hence don't send
+           * SIGCONT on SIGKILL. */
+@@ -303,17 +346,11 @@ static int cg_kill_items(
+          * is repeated until no further processes are added to the
+          * tasks list, to properly handle forking processes */
+ 
+-        if (!s) {
+-                s = allocated_set = set_new(NULL);
+-                if (!s)
+-                        return -ENOMEM;
+-        }
+-
+         do {
+                 _cleanup_fclose_ FILE *f = NULL;
+                 done = true;
+ 
+-                r = cg_enumerate_items(SYSTEMD_CGROUP_CONTROLLER, path, &f, item);
++                r = xfopenat(fd, item, "re", /* open_flags= */ 0, &f);
+                 if (r == -ENOENT)
+                         break;
+                 if (r < 0)
+@@ -368,7 +405,8 @@ static int cg_kill_items(
+         return ret;
+ }
+ 
+-int cg_kill(
++static int cg_kill_fd(
++                int fd,
+                 const char *path,
+                 int sig,
+                 CGroupFlags flags,
+@@ -378,7 +416,10 @@ int cg_kill(
+ 
+         int r, ret;
+ 
+-        r = cg_kill_items(path, sig, flags, s, log_kill, userdata, "cgroup.procs");
++        assert(fd >= 0);
++        assert(path);
++
++        r = cg_kill_items(fd, path, sig, flags, s, log_kill, userdata, "cgroup.procs");
+         if (r < 0 || sig != SIGKILL)
+                 return r;
+ 
+@@ -393,13 +434,43 @@ int cg_kill(
+         if (r == 0)
+                 return ret;
+ 
+-        r = cg_kill_items(path, sig, flags, s, log_kill, userdata, "cgroup.threads");
++        r = cg_kill_items(fd, path, sig, flags, s, log_kill, userdata, "cgroup.threads");
+         if (r < 0)
+                 return r;
+ 
+         return r > 0 || ret > 0;
+ }
+ 
++int cg_kill(
++                const char *path,
++                int sig,
++                CGroupFlags flags,
++                Set *s,
++                cg_kill_log_func_t log_kill,
++                void *userdata) {
++
++        _cleanup_set_free_ Set *allocated_set = NULL;
++        _cleanup_close_ int fd = -EBADF;
++
++        assert(path);
++        assert(sig >= 0);
++
++        if (!s) {
++                s = allocated_set = set_new(/* hash_ops= */ NULL);
++                if (!s)
++                        return -ENOMEM;
++        }
++
++        /* Open the cgroup once, and then access its files relative to that fd */
++        fd = cg_path_open_full(path, O_PATH);
++        if (fd == -ENOENT)
++                return 0;
++        if (fd < 0)
++                return log_debug_errno(fd, "Failed to open cgroup '%s': %m", path);
++
++        return cg_kill_fd(fd, path, sig, flags, s, log_kill, userdata);
++}
++
+ int cg_kill_kernel_sigkill(const char *path) {
+         /* Kills the cgroup at `path` directly by writing to its cgroup.kill file.  This sends SIGKILL to all
+          * processes in the cgroup and has the advantage of being completely atomic, unlike cg_kill_items(). */
+@@ -423,6 +494,74 @@ int cg_kill_kernel_sigkill(const char *path) {
+         return 0;
+ }
+ 
++/* About as deep as the recursion this replaced got, before the paths got longer than PATH_MAX. The depth of
++ * a delegated subtree is under the control of its user, hence don't go deeper. */
++#define CGROUP_KILL_DEPTH_MAX 2048U
++
++typedef struct CGroupKillFrame {
++        DIR *dir;               /* the cgroup's subgroups, read as we go */
++        size_t path_len;        /* length of the cgroup's path in the path buffer */
++        int ret;
++        bool done;              /* no more subgroups are read */
++} CGroupKillFrame;
++
++static void cg_kill_frame_array_free(CGroupKillFrame *frames, size_t n) {
++        FOREACH_ARRAY(f, frames, n)
++                safe_closedir(f->dir);
++
++        free(frames);
++}
++
++static void cg_kill_visit(
++                CGroupKillFrame *f,
++                int fd,
++                const char *path,
++                int sig,
++                CGroupFlags flags,
++                Set *s,
++                cg_kill_log_func_t log_kill,
++                void *userdata) {
++
++        _unused_ _cleanup_close_ int fd_close = fd; /* take possession */
++        int r;
++
++        assert(f);
++        assert(path);
++
++        /* fd may also be the error from opening the cgroup. Kills the processes of the cgroup and stores the
++         * result in the frame, together with the cgroup opened for reading its subgroups, unless that fails. */
++
++        f->dir = NULL;
++
++        if (fd < 0) {
++                f->ret = fd == -ENOENT ? 0 : log_debug_errno(fd, "Failed to open cgroup '%s': %m", path);
++                return;
++        }
++
++        f->ret = cg_kill_fd(fd, path, sig, flags, s, log_kill, userdata);
++
++        _cleanup_close_ int dfd = fd_reopen(fd, O_RDONLY|O_DIRECTORY);
++        if (dfd >= 0)
++                f->dir = take_fdopendir(&dfd);
++        if (!f->dir) {
++                r = dfd < 0 ? dfd : -errno;
++                if (r != -ENOENT)
++                        RET_GATHER(f->ret, log_debug_errno(r, "Failed to enumerate cgroup '%s' subgroups: %m", path));
++        }
++}
++
++static void cg_kill_merge(int *ret, int r, const char *path) {
++        assert(ret);
++        assert(path);
++
++        /* Merges the result of a subgroup into its parent's, like the recursion did */
++
++        if (r < 0)
++                log_debug_errno(r, "Failed to recursively kill processes in cgroup '%s': %m", path);
++        if (r != 0 && *ret >= 0)
++                *ret = r;
++}
++
+ int cg_kill_recursive(
+                 const char *path,
+                 int sig,
+@@ -431,7 +570,12 @@ int cg_kill_recursive(
+                 cg_kill_log_func_t log_kill,
+                 void *userdata) {
+ 
+-        int r, ret;
++        _cleanup_set_free_ Set *allocated_set = NULL;
++        CGroupKillFrame *frames = NULL;
++        size_t n_frames = 0;
++        int r, ret = 0;
++
++        CLEANUP_ARRAY(frames, n_frames, cg_kill_frame_array_free);
+ 
+         assert(path);
+         assert(sig >= 0);
+@@ -441,43 +585,97 @@ int cg_kill_recursive(
+                 /* ignore CGROUP_SIGCONT, since this is a no-op alongside SIGKILL */
+                 ret = cg_kill_kernel_sigkill(path);
+         else {
+-                _cleanup_set_free_ Set *allocated_set = NULL;
+-                _cleanup_closedir_ DIR *d = NULL;
+-
+                 if (!s) {
+-                        s = allocated_set = set_new(NULL);
++                        s = allocated_set = set_new(/* hash_ops= */ NULL);
+                         if (!s)
+                                 return -ENOMEM;
+                 }
+ 
+-                ret = cg_kill(path, sig, flags, s, log_kill, userdata);
++                /* Walk the subtree by fd with an explicit stack that holds a DIR per level, like the recursion did,
++                 * so that the length of the paths doesn't matter. The path is only maintained for logging. */
+ 
+-                r = cg_enumerate_subgroups(SYSTEMD_CGROUP_CONTROLLER, path, &d);
+-                if (r < 0) {
+-                        if (r != -ENOENT)
+-                                RET_GATHER(ret, r);
++                _cleanup_free_ char *p = strdup(empty_to_root(path));
++                if (!p)
++                        return -ENOMEM;
++                size_t n = strlen(p);
+ 
+-                        return ret;
+-                }
++                CGroupKillFrame top = { .path_len = n };
++                cg_kill_visit(&top, cg_path_open_full(path, O_PATH), p, sig, flags, s, log_kill, userdata);
+ 
+-                for (;;) {
+-                        _cleanup_free_ char *fn = NULL, *p = NULL;
++                if (!top.dir)
++                        ret = top.ret;
++                else if (!GREEDY_REALLOC(frames, 1)) {
++                        safe_closedir(top.dir);
++                        return -ENOMEM;
++                } else {
++                        frames[n_frames++] = top;
++
++                        for (;;) {
++                                CGroupKillFrame *f = frames + n_frames - 1;
++                                _cleanup_free_ char *fn = NULL;
++
++                                /* Drop the name of the previous subgroup */
++                                n = f->path_len;
++                                p[n] = 0;
++
++                                r = f->done ? 0 : cg_read_subgroup(f->dir, &fn);
++                                if (r < 0)
++                                        RET_GATHER(f->ret, log_debug_errno(r, "Failed to read subgroup from cgroup '%s': %m", p));
++                                if (r <= 0) {
++                                        int x;
++
++                                        x = f->ret;
++                                        safe_closedir(f->dir);
++                                        n_frames--;
++
++                                        if (n_frames == 0) {
++                                                ret = x;
++                                                break;
++                                        }
++
++                                        /* Remove the cgroup once its subtree is done, like the recursion did */
++                                        if (FLAGS_SET(flags, CGROUP_REMOVE)) {
++                                                int q;
++
++                                                q = cg_rmdir(SYSTEMD_CGROUP_CONTROLLER, p);
++                                                if (!IN_SET(q, -ENOENT, -EBUSY))
++                                                        RET_GATHER(x, q);
++                                        }
++
++                                        cg_kill_merge(&frames[n_frames - 1].ret, x, p);
++                                        continue;
++                                }
+ 
+-                        r = cg_read_subgroup(d, &fn);
+-                        if (r < 0) {
+-                                RET_GATHER(ret, r);
+-                                break;
+-                        }
+-                        if (r == 0)
+-                                break;
++                                if (!GREEDY_REALLOC(frames, n_frames + 1) || cg_path_buffer_append(&p, &n, fn) < 0) {
++                                        /* Give up on this cgroup, like the recursion did when it ran out of memory. */
++                                        f = frames + n_frames - 1;
++                                        f->ret = -ENOMEM;
++                                        f->done = true;
++                                        continue;
++                                }
+ 
+-                        p = path_join(empty_to_root(path), fn);
+-                        if (!p)
+-                                return -ENOMEM;
++                                f = frames + n_frames - 1;
++
++                                if (n_frames > CGROUP_KILL_DEPTH_MAX) {
++                                        r = log_debug_errno(SYNTHETIC_ERRNO(E2BIG),
++                                                            "Not descending into cgroup '%s', it is more than %u levels below '%s'.",
++                                                            p, CGROUP_KILL_DEPTH_MAX, path);
++                                        cg_kill_merge(&f->ret, r, p);
++                                        continue;
++                                }
+ 
+-                        r = cg_kill_recursive(p, sig, flags, s, log_kill, userdata);
+-                        if (r != 0 && ret >= 0)
+-                                ret = r;
++                                CGroupKillFrame child = { .path_len = n };
++                                cg_kill_visit(&child,
++                                              xopenat(dirfd(f->dir), fn, O_PATH|O_DIRECTORY|O_NOFOLLOW,
++                                                       /* xopen_flags= */ 0, /* mode= */ 0),
++                                              p, sig, flags, s, log_kill, userdata);
++                                if (!child.dir) {
++                                        cg_kill_merge(&f->ret, child.ret, p);
++                                        continue;
++                                }
++
++                                frames[n_frames++] = child;
++                        }
+                 }
+         }
+ 

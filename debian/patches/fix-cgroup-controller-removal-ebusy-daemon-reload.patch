@@ -1,0 +1,56 @@
+From 8886dab7ff5ed22907ceba2b1ac40ecaa2db16f8 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Zbigniew=20J=C4=99drzejewski-Szmek?= <zbyszek@amutable.com>
+Date: Wed, 9 Dec 2026 16:00:28 +0100
+Subject: [PATCH] cgroup: Fix controller removal failing with EBUSY on
+ daemon-reload (#45332)
+
+The kernel only lets us remove a controller from a cgroup's
+cgroup.subtree_control once none of its children have it in theirs. So
+before realising a slice, unit_realize_cgroup_now_disable() walks the
+units below it and takes away whatever they should no longer have.
+
+Rather unfortunately, both comparisons in
+unit_has_mask_disables_realized(), which decides whether a unit has
+anything to give up, have been the wrong way around since I added them
+in 4f6f62e468db ("cgroup: Traverse leaves to realised cgroup to release
+controllers"). They check that everything the unit should have is
+enabled, which is what unit_has_mask_enables_realized() is for, instead
+of checking that nothing else is. So a child slice which only has a
+controller to lose is skipped, and the write to its parent then fails.
+Whoops!
+
+We mostly get away with this because a slice is usually queued for
+realisation after its children. But after a daemon-reload every unit
+with a cgroup is queued in the order it was deserialised, which is
+arbitrary. For example, after changing DefaultIOAccounting= from yes to
+no and reloading:
+
+Failed to disable controller io for /system.slice
+(/sys/fs/cgroup/system.slice/cgroup.subtree_control): Device or resource
+busy
+
+The child slices do drop io when their turn comes, but io stays enabled
+in system.slice until something else gets it realised again.
+
+Setting DisableControllers= on a running slice fares worse, since the
+slices below it aren't queued at all. The controller then stays enabled
+in them, and so in the slice itself.
+
+To fix this, let's swap the arguments, so that the function does what
+its comment says.
+
+Fixes: #33819
+
+--- a/src/core/cgroup.c
++++ b/src/core/cgroup.c
+@@ -2776,8 +2776,8 @@ static bool unit_has_mask_disables_reali
+          * already removed. */
+ 
+         return !u->cgroup_realized ||
+-                (FLAGS_SET(u->cgroup_realized_mask, target_mask & CGROUP_MASK_V1) &&
+-                 FLAGS_SET(u->cgroup_enabled_mask, enable_mask & CGROUP_MASK_V2));
++                (FLAGS_SET(target_mask, u->cgroup_realized_mask & CGROUP_MASK_V1) &&
++                 FLAGS_SET(enable_mask, u->cgroup_enabled_mask & CGROUP_MASK_V2));
+ }
+ 
+ static bool unit_has_mask_enables_realized(

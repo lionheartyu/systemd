@@ -1,0 +1,20 @@
+From 4e3fefae74d7b6a79b13c2bb0171f37537926e6f Mon Sep 17 00:00:00 2001
+From: GreyXor <greyxor@protonmail.com>
+Date: Mon, 16 Nov 2026 09:14:13 +0100
+Subject: [PATCH] homework: fix off-by-one in uid range mapped above the homed
+ range
+
+
+diff --git a/src/home/homework-mount.c b/src/home/homework-mount.c
+index 4f74acd71c..4a3a6c782c 100644
+--- a/src/home/homework-mount.c
++++ b/src/home/homework-mount.c
+@@ -212,7 +212,7 @@ static int make_home_userns(uid_t stored_uid, uid_t exposed_uid) {
+ 
+         /* Map everything above the homed UID range to itself (again, excluding the UID we actually care
+          * about if it is in that range). Also we leave "nobody" itself excluded) */
+-        r = append_identity_range(&text, HOME_UID_MAX, UID_NOBODY, stored_uid);
++        r = append_identity_range(&text, HOME_UID_MAX + 1, UID_NOBODY, stored_uid);
+         if (r < 0)
+                 return log_oom();
+

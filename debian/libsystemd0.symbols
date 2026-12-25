@@ -621,16 +621,20 @@ libsystemd.so.0 libsystemd0 #MINVER#
  sd_peer_get_session@LIBSYSTEMD_211 211
  sd_peer_get_slice@LIBSYSTEMD_211 211
  sd_peer_get_unit@LIBSYSTEMD_211 211
+ sd_peer_get_unit_cgroup@LIBSYSTEMD_255 255.2-4deepin101
  sd_peer_get_user_slice@LIBSYSTEMD_220 220
  sd_peer_get_user_unit@LIBSYSTEMD_211 211
+ sd_peer_get_user_unit_cgroup@LIBSYSTEMD_255 255.2-4deepin101
  sd_pid_get_cgroup@LIBSYSTEMD_226 226
  sd_pid_get_machine_name@LIBSYSTEMD_209 0
  sd_pid_get_owner_uid@LIBSYSTEMD_209 0
  sd_pid_get_session@LIBSYSTEMD_209 0
  sd_pid_get_slice@LIBSYSTEMD_209 0
  sd_pid_get_unit@LIBSYSTEMD_209 0
+ sd_pid_get_unit_cgroup@LIBSYSTEMD_255 255.2-4deepin101
  sd_pid_get_user_slice@LIBSYSTEMD_220 220
  sd_pid_get_user_unit@LIBSYSTEMD_209 0
+ sd_pid_get_user_unit_cgroup@LIBSYSTEMD_255 255.2-4deepin101
  sd_pid_notify@LIBSYSTEMD_214 214
  sd_pid_notify_barrier@LIBSYSTEMD_254 254
  sd_pid_notify_with_fds@LIBSYSTEMD_219 219
@@ -642,8 +646,10 @@ libsystemd.so.0 libsystemd0 #MINVER#
  sd_pidfd_get_session@LIBSYSTEMD_253 253
  sd_pidfd_get_slice@LIBSYSTEMD_253 253
  sd_pidfd_get_unit@LIBSYSTEMD_253 253
+ sd_pidfd_get_unit_cgroup@LIBSYSTEMD_255 255.2-4deepin101
  sd_pidfd_get_user_slice@LIBSYSTEMD_253 253
  sd_pidfd_get_user_unit@LIBSYSTEMD_253 253
+ sd_pidfd_get_user_unit_cgroup@LIBSYSTEMD_255 255.2-4deepin101
  sd_seat_can_graphical@LIBSYSTEMD_209 0
  sd_seat_can_multi_session@LIBSYSTEMD_209 0
  sd_seat_can_tty@LIBSYSTEMD_209 0

@@ -1,0 +1,352 @@
+From c8e5be587d1726946295cadb025147f4fbcc3993 Mon Sep 17 00:00:00 2001
+From: Yu Watanabe <watanabe.yu+github@gmail.com>
+Date: Mon, 17 Aug 2026 02:27:17 +0900
+Subject: [PATCH] timesyncd: resolve NTP hostnames through resolved's varlink
+ interface (#43380)
+
+With DNSSEC on, resolved can't validate anything until the clock is
+correct,
+and without an RTC the only thing that fixes the clock is talking to the
+NTP servers we're trying to resolve.
+
+On glibc the timesyncd unit sets SYSTEMD_NSS_RESOLVE_VALIDATE=0 and
+nss-resolve turns that into a per-query flag, which breaks the
+chicken/egg. musl and systems not using nss-resolve have no NSS, so
+nothing
+reads it there and we're stuck.
+
+So talk to resolved directly when it's there, and pass
+SD_RESOLVED_NO_VALIDATE until we've synced the clock ourselves. Lookups
+after that are validated normally, which is better than what we get from
+nss. If resolved isn't around we keep using getaddrinfo().
+
+Tested on musl in qemu with the RTC set to 2020 and DNSSEC=yes.
+timesyncd syncs when it couldn't before, while `resolvectl query` still
+fails with signature-expired, so the "relaxation" is scoped to only
+timesyncd.
+Once the clock is synced subsequent timesyncd resolver queries no longer
+include the flag to disable validation.
+
+fixes #20235
+
+[v255 backport note: this upstream change is adapted to systemd 255.2. The
+v255 tree has no sd-varlink.h/sd-json.h yet, so the plain Varlink and
+JsonVariant APIs (Varlink, JsonVariant, varlink_*, json_*) are used instead
+of the sd_varlink_*/sd_json_* variants, and varlink_invokeb() is called with
+a JSON_BUILD_OBJECT() fragment because the 255.2 variadic JSON builder does
+not accept a bare pair list at the top level. v255 also does not have
+src/shared/resolve-varlink-util.h (dispatch_resolve_hostname_reply()), so the
+ResolveHostname() reply is dispatched locally with json_dispatch(), and
+src/resolve/resolved-def.h must be pulled in via src/timesync/meson.build.
+systemd-resolved-varlink.socket does not exist in 255.2 (resolved binds
+/run/systemd/resolve/io.systemd.Resolve itself), so only
+After=systemd-resolved.service is added to the unit. The test in
+TEST-45-TIMEDATE is ported to test/units/testsuite-45.sh, which has no
+systemd-resolved-varlink.socket, and asserts the resolver path using the
+"Selected address" / getaddrinfo fallback log lines (255.2's varlink code
+does not log the method name).]
+
+Index: systemd/src/timesync/timesyncd-manager.c
+===================================================================
+--- systemd.orig/src/timesync/timesyncd-manager.c	2026-12-24 22:08:43.477662223 +0800
++++ systemd/src/timesync/timesyncd-manager.c	2026-12-24 22:10:48.944030904 +0800
+@@ -8,6 +8,7 @@
+ #include <stdlib.h>
+ #include <sys/timerfd.h>
+ #include <sys/timex.h>
++#include <net/if_arp.h>
+ #include <sys/types.h>
+ 
+ #include "sd-daemon.h"
+@@ -778,6 +779,192 @@
+         return manager_begin(m);
+ }
+ 
++typedef struct ResolveAddress {
++        int ifindex;
++        int family;
++        size_t address_size;
++        union in_addr_union address;
++} ResolveAddress;
++
++static int json_dispatch_resolve_address(const char *name, JsonVariant *variant, JsonDispatchFlags flags, void *userdata) {
++        ResolveAddress *a = ASSERT_PTR(userdata);
++        union in_addr_union buf = {};
++        JsonVariant *i;
++        size_t n, k = 0;
++
++        assert(variant);
++
++        if (!json_variant_is_array(variant))
++                return json_log(variant, flags, SYNTHETIC_ERRNO(EINVAL), "JSON field '%s' is not an array.", strna(name));
++
++        n = json_variant_elements(variant);
++        if (!IN_SET(n, 4, 16))
++                return json_log(variant, flags, SYNTHETIC_ERRNO(EINVAL), "JSON field '%s' is array of unexpected size.", strna(name));
++
++        JSON_VARIANT_ARRAY_FOREACH(i, variant) {
++                int64_t b;
++
++                if (!json_variant_is_integer(i))
++                        return json_log(variant, flags, SYNTHETIC_ERRNO(EINVAL),
++                                        "Element %zu of JSON field '%s' is not an integer.", k, strna(name));
++
++                b = json_variant_integer(i);
++                if (b < 0 || b > 0xff)
++                        return json_log(variant, flags, SYNTHETIC_ERRNO(EINVAL),
++                                        "Element %zu of JSON field '%s' is out of range 0..255.", k, strna(name));
++
++                buf.bytes[k++] = (uint8_t) b;
++        }
++
++        a->address = buf;
++        a->address_size = k;
++
++        return 0;
++}
++
++static int json_dispatch_nullable_int(const char *name, JsonVariant *variant, JsonDispatchFlags flags, void *userdata) {
++
++        if (json_variant_is_null(variant))
++                return 0;
++
++        return json_dispatch_int(name, variant, flags, userdata);
++}
++
++static int manager_resolve_varlink_reply(
++                Varlink *link,
++                JsonVariant *parameters,
++                const char *error_id,
++                VarlinkReplyFlags flags,
++                void *userdata) {
++
++        Manager *m = ASSERT_PTR(userdata);
++        JsonVariant *addresses, *entry;
++        int r;
++
++        assert(m->current_server_name);
++
++        _unused_ _cleanup_(varlink_unrefp) Varlink *link_free = TAKE_PTR(m->resolve_varlink);
++
++        if (!isempty(error_id)) {
++                log_debug("Failed to resolve %s: %s", m->current_server_name->string, error_id);
++
++                /* Try next one */
++                return manager_connect(m);
++        }
++
++        addresses = json_variant_by_key(parameters, "addresses");
++        if (!addresses || !json_variant_is_array(addresses)) {
++                log_warning("Failed to parse reply for %s, ignoring.", m->current_server_name->string);
++
++                return manager_connect(m);
++        }
++
++        JSON_VARIANT_ARRAY_FOREACH(entry, addresses) {
++                static const JsonDispatch dispatch_table[] = {
++                        { "ifindex", _JSON_VARIANT_TYPE_INVALID, json_dispatch_nullable_int,    offsetof(ResolveAddress, ifindex), 0              },
++                        { "family",  JSON_VARIANT_INTEGER,       json_dispatch_int,             offsetof(ResolveAddress, family),  JSON_MANDATORY },
++                        { "address", _JSON_VARIANT_TYPE_INVALID, json_dispatch_resolve_address, 0,                                 JSON_MANDATORY },
++                        {}
++                };
++
++                _cleanup_free_ char *pretty = NULL;
++                union sockaddr_union sa = {};
++                ResolveAddress ra = {
++                        .family = AF_UNSPEC,
++                };
++                ServerAddress *a;
++
++                r = json_dispatch(entry, dispatch_table, JSON_LOG, &ra);
++                if (r < 0) {
++                        log_warning_errno(r, "Failed to parse address of %s, ignoring: %m", m->current_server_name->string);
++                        continue;
++                }
++
++                if (!IN_SET(ra.family, AF_INET, AF_INET6)) {
++                        log_debug("Ignoring unsuitable address protocol for %s.", m->current_server_name->string);
++                        continue;
++                }
++
++                if (ra.address_size != FAMILY_ADDRESS_SIZE(ra.family)) {
++                        log_debug("Ignoring address of unexpected size for %s.", m->current_server_name->string);
++                        continue;
++                }
++
++                r = sockaddr_set_in_addr(&sa, ra.family, &ra.address, 123);
++                if (r < 0) {
++                        log_warning_errno(r, "Failed to convert address for %s, trying next host: %m", m->current_server_name->string);
++                        return manager_connect(m);
++                }
++
++                /* Only link-local addresses need a scope, setting it on a global one pins us to one interface. */
++                if (ra.family == AF_INET6 && in6_addr_is_link_local(&ra.address.in6))
++                        sa.in6.sin6_scope_id = ra.ifindex;
++
++                r = server_address_new(m->current_server_name, &a, &sa, SOCKADDR_LEN(sa));
++                if (r < 0) {
++                        log_warning_errno(r, "Failed to add server address, trying next host: %m");
++                        return manager_connect(m);
++                }
++
++                (void) server_address_pretty(a, &pretty);
++                log_debug("Resolved address %s for %s.", strna(pretty), m->current_server_name->string);
++        }
++
++        if (!m->current_server_name->addresses) {
++                log_error("Failed to find suitable address for host %s.", m->current_server_name->string);
++
++                /* Try next host */
++                return manager_connect(m);
++        }
++
++        manager_set_server_address(m, m->current_server_name->addresses);
++
++        return manager_begin(m);
++}
++
++/* Resolve the current server name through resolved's Varlink interface. This returns 0 if resolved is
++ * unavailable */
++static int manager_resolve_varlink(Manager *m) {
++        _cleanup_(varlink_close_unrefp) Varlink *link = NULL;
++        int r;
++
++        assert(m);
++        assert(m->current_server_name);
++
++        r = varlink_connect_address(&link, "/run/systemd/resolve/io.systemd.Resolve");
++        if (r < 0) {
++                log_debug_errno(r, "Failed to connect to systemd-resolved, using getaddrinfo(): %m");
++                return 0;
++        }
++
++        (void) varlink_set_description(link, "timesyncd-resolve");
++        (void) varlink_set_relative_timeout(link, SD_RESOLVED_QUERY_TIMEOUT_USEC);
++
++        r = varlink_attach_event(link, m->event, SD_EVENT_PRIORITY_NORMAL);
++        if (r < 0)
++                return log_error_errno(r, "Failed to attach Varlink connection to event loop: %m");
++
++        r = varlink_bind_reply(link, manager_resolve_varlink_reply);
++        if (r < 0)
++                return log_error_errno(r, "Failed to bind Varlink reply callback: %m");
++
++        varlink_set_userdata(link, m);
++
++        /* Ask resolved to skip DNSSEC validation as long as our clock is not synchronized yet. */
++        r = varlink_invokeb(
++                        link,
++                        "io.systemd.Resolve.ResolveHostname",
++                        JSON_BUILD_OBJECT(
++                                        JSON_BUILD_PAIR("name", JSON_BUILD_STRING(m->current_server_name->string)),
++                                        JSON_BUILD_PAIR_CONDITION(!socket_ipv6_is_enabled(), "family", JSON_BUILD_INTEGER(AF_INET)),
++                                        JSON_BUILD_PAIR("flags", JSON_BUILD_UNSIGNED(m->synchronized ? 0 : SD_RESOLVED_NO_VALIDATE))));
++        if (r < 0)
++                return log_error_errno(r, "Failed to call ResolveHostname(): %m");
++
++        m->resolve_varlink = TAKE_PTR(link);
++        return 1;
++}
++
+ static int manager_retry_connect(sd_event_source *source, usec_t usec, void *userdata) {
+         Manager *m = ASSERT_PTR(userdata);
+ 
+Index: systemd/units/systemd-timesyncd.service.in
+===================================================================
+--- systemd.orig/units/systemd-timesyncd.service.in	2026-12-24 22:08:43.477662223 +0800
++++ systemd/units/systemd-timesyncd.service.in	2026-12-24 22:08:43.473662084 +0800
+@@ -13,7 +13,7 @@
+ ConditionCapability=CAP_SYS_TIME
+ ConditionVirtualization=!container
+ DefaultDependencies=no
+-After=systemd-sysusers.service
++After=systemd-sysusers.service systemd-resolved.service
+ Before=time-set.target sysinit.target shutdown.target
+ Conflicts=shutdown.target
+ Wants=time-set.target
+Index: systemd/test/units/testsuite-45.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-45.sh	2026-12-24 22:08:43.477662223 +0800
++++ systemd/test/units/testsuite-45.sh	2026-12-24 22:08:43.473662084 +0800
+@@ -245,6 +245,19 @@
+     return 1
+ }
+ 
++assert_timesyncd_log() {
++    local cursor="${1:?}"
++    local match="${2:?}"
++
++    for _ in {0..29}; do
++        journalctl --sync
++        journalctl -q -u systemd-timesyncd.service --after-cursor="$(<"$cursor")" --grep "$match" >/dev/null && return 0
++        sleep .5
++    done
++
++    return 1
++}
++
+ testcase_ntp() {
+     # timesyncd has ConditionVirtualization=!container by default; drop/mock that for testing
+     if systemd-detect-virt --container --quiet; then
+@@ -328,6 +341,61 @@
+     [[ "$(networkctl status "$interface" --json=short | jq -r "$expr")" == "$value" ]]
+ }
+ 
++teardown_timesyncd_resolve() {
++    set +eu
++
++    systemctl start systemd-resolved.service
++
++    rm -rf /run/systemd/system/systemd-timesyncd.service.d
++    systemctl daemon-reload
++    systemctl stop systemd-timesyncd
++}
++
++testcase_timesyncd_resolve() {
++    local cursor
++
++    if systemd-detect-virt -cq; then
++        echo "This test case requires a VM, skipping..."
++        return 0
++    fi
++
++    if ! command -v resolvectl >/dev/null; then
++        echo "This test requires systemd-resolved, skipping..."
++        return 0
++    fi
++
++    trap teardown_timesyncd_resolve RETURN
++
++    mkdir -p /run/systemd/system/systemd-timesyncd.service.d
++    cat >/run/systemd/system/systemd-timesyncd.service.d/10-debug.conf <<EOF
++[Service]
++Environment=SYSTEMD_LOG_LEVEL=debug
++EOF
++    systemctl daemon-reload
++
++    systemctl unmask systemd-resolved
++    systemctl unmask systemd-timesyncd
++    systemctl start systemd-resolved.service
++    systemctl restart systemd-timesyncd
++
++    cursor="$(mktemp)"
++
++    # Should use resolved for resolving names
++    journalctl -n0 -q --cursor-file="$cursor"
++    busctl call org.freedesktop.timesync1 /org/freedesktop/timesync1 org.freedesktop.timesync1.Manager \
++        SetRuntimeNTPServers as 1 foo.localhost
++    assert_timesyncd_log "$cursor" "Selected address"
++
++    # Without resolved, it should fall back to getaddrinfo
++    systemctl stop systemd-resolved.service
++
++    journalctl -n0 -q --cursor-file="$cursor"
++    busctl call org.freedesktop.timesync1 /org/freedesktop/timesync1 org.freedesktop.timesync1.Manager \
++        SetRuntimeNTPServers as 1 foo.localhost
++    # Only the getaddrinfo path logs this, so it tells us which resolver ran
++    assert_timesyncd_log "$cursor" "Failed to connect to systemd-resolved, using getaddrinfo"
++}
++
+ testcase_timesyncd() {
+     if systemd-detect-virt -cq; then
+         echo "This test case requires a VM, skipping..."

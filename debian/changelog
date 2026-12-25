@@ -1,3 +1,21 @@
+systemd (255.2-4deepin101) unstable; urgency=medium
+
+  * Integrate backport PRs #524-#560 (35 PRs, #536 excluded as
+    superseded by #542). Includes quilt conflict resolutions for
+    #547/#541 (duplicate HOME_UID_MAX+1), #548/#544 (duplicate
+    HeldJobRemoved struct and missing NULL sentinel in
+    extract_many_words), #557/#560 (duplicate manager_resolve_varlink
+    implementation). Build and test fixes: added #include <net/if_arp.h>
+    for ARPHRD_ETHER/ARPHRD_INFINIBAND in timesyncd-manager.c, removed
+    duplicate function implementations from feat patch (provided by fix
+    patch), updated debian/libsystemd0.symbols for new sd_*_get_*_unit_cgroup
+    symbols from #524, dropped v256+ capsule@.service test case from
+    test-cgroup-util in #524, added tm_year sub-unit reset in
+    tm_within_bounds() for year-rollover test cases in #538, and adjusted
+    bootctl missing-directory log grep in test-bootctl-install.sh for #539.
+
+ -- jiabowen <jiabowen@uniontech.com>  Fri, 25 Dec 2026 09:50:00 +0800
+
 systemd (255.2-4deepin100) unstable; urgency=medium
 
   * Fix false Google VM detection on physical Chromebooks by matching the

@@ -1,0 +1,227 @@
+From 330165d7af788c992065d6a0eb1423a467ad9800 Mon Sep 17 00:00:00 2001
+From: Yu Watanabe <watanabe.yu+github@gmail.com>
+Date: Wed, 16 Dec 2026 20:36:39 +0900
+Subject: [PATCH] Fix several input validation and memory safety issues
+ (#45172)
+
+
+diff --git a/src/basic/fileio.c b/src/basic/fileio.c
+--- a/src/basic/fileio.c
++++ b/src/basic/fileio.c
+@@ -694,7 +694,10 @@ int read_full_stream_full(
+                         break;
+ 
+                 if (size != SIZE_MAX && !FLAGS_SET(flags, READ_FULL_FILE_FAIL_WHEN_LARGER)) { /* If we got asked to read some specific size, we already sized the buffer right, hence leave */
+-                        assert(l == size);
++                        if (l < size && n >= READ_FULL_BYTES_MAX) {
++                                r = -E2BIG;
++                                goto finalize;
++                        }
+                         break;
+                 }
+ 
+diff --git a/src/basic/hexdecoct.c b/src/basic/hexdecoct.c
+--- a/src/basic/hexdecoct.c
++++ b/src/basic/hexdecoct.c
+@@ -712,12 +712,15 @@ ssize_t base64_append(
+                 size_t indent,
+                 size_t width) {
+ 
++        if (width <= indent)
++                return base64_append_width(prefix, plen, '\n', indent, p, l, 1);
++
+         if (plen > width / 2 || plen + indent > width)
+                 /* leave indent on the left, keep last column free */
+                 return base64_append_width(prefix, plen, '\n', indent, p, l, width - indent);
+         else
+                 /* leave plen on the left, keep last column free */
+-                return base64_append_width(prefix, plen, ' ', plen + 1, p, l, width - plen - 1);
++                return base64_append_width(prefix, plen, ' ', plen + 1, p, l, MAX(width - plen - 1, (size_t) 1));
+ }
+ 
+ static int unbase64_next(const char **p, size_t *l) {
+diff --git a/src/basic/parse-util.c b/src/basic/parse-util.c
+--- a/src/basic/parse-util.c
++++ b/src/basic/parse-util.c
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+ 
++#include <ctype.h>
+ #include <errno.h>
+ #include <inttypes.h>
+ #include <net/if.h>
+@@ -410,10 +411,11 @@ int safe_atou_full(const char *s, unsign
+          * otherwise, so that we return EINVAL preferably over ERANGE. */
+ 
+         if (FLAGS_SET(base, SAFE_ATO_REFUSE_LEADING_WHITESPACE) &&
+-            strchr(WHITESPACE, s[0]))
++            isspace((unsigned char) s[0]))
+                 return -EINVAL;
+ 
+-        s += strspn(s, WHITESPACE);
++        while (isspace((unsigned char) *s))
++                s++;
+ 
+         if (FLAGS_SET(base, SAFE_ATO_REFUSE_PLUS_MINUS) &&
+             IN_SET(s[0], '+', '-'))
+@@ -496,10 +498,11 @@ int safe_atollu_full(const char *s, unsi
+         assert(SAFE_ATO_MASK_FLAGS(base) <= 16);
+ 
+         if (FLAGS_SET(base, SAFE_ATO_REFUSE_LEADING_WHITESPACE) &&
+-            strchr(WHITESPACE, s[0]))
++            isspace((unsigned char) s[0]))
+                 return -EINVAL;
+ 
+-        s += strspn(s, WHITESPACE);
++        while (isspace((unsigned char) *s))
++                s++;
+ 
+         if (FLAGS_SET(base, SAFE_ATO_REFUSE_PLUS_MINUS) &&
+             IN_SET(s[0], '+', '-'))
+diff --git a/src/core/exec-credential.c b/src/core/exec-credential.c
+--- a/src/core/exec-credential.c
++++ b/src/core/exec-credential.c
+@@ -320,7 +320,7 @@ static int load_credential_glob(
+                 if (!j)
+                         return -ENOMEM;
+ 
+-                r = safe_glob(j, 0, &pglob);
++                r = safe_glob(j, GLOB_NOESCAPE, &pglob);
+                 if (r == -ENOENT)
+                         continue;
+                 if (r < 0)
+diff --git a/src/core/unit-printf.c b/src/core/unit-printf.c
+--- a/src/core/unit-printf.c
++++ b/src/core/unit-printf.c
+@@ -67,8 +67,7 @@ static int specifier_last_component_unes
+         r = specifier_last_component(specifier, data, root, userdata, &p);
+         if (r < 0)
+                 return r;
+-
+-        return unit_name_unescape(p, ret);
++        return unit_name_unescape(strempty(p), ret);
+ }
+ 
+ static int specifier_filename(char specifier, const void *data, const char *root, const void *userdata, char **ret) {
+diff --git a/src/pcrlock/pcrlock.c b/src/pcrlock/pcrlock.c
+--- a/src/pcrlock/pcrlock.c
++++ b/src/pcrlock/pcrlock.c
+@@ -1384,10 +1384,19 @@ static int event_log_record_validate_has
+                 /* Here the extended hash value is the hash value of the variable data (i.e. excluding the
+                  * name).
+                  *
+-                 * Note: we already checked the general validity of the UEFI_VARIABLE_DATA structure, hence
+-                 * no need to do so again. */
++                 * Validate the name bounds here too, since --raw-description skips parsing the variable
++                 * data. */
++
++                if (record->event_payload_valid == EVENT_PAYLOAD_VALID_NO)
++                        return 1;
++
++                if (record->firmware_payload_size < offsetof(UEFI_VARIABLE_DATA, unicodeName) ||
++                    vdata->unicodeNameLength > (record->firmware_payload_size - offsetof(UEFI_VARIABLE_DATA, unicodeName)) / 2) {
++                        log_debug("EFI variable payload malformed, marking invalid.");
++                        record->event_payload_valid = EVENT_PAYLOAD_VALID_NO;
++                        return 1;
++                }
+ 
+-                assert(record->firmware_payload_size >= offsetof(UEFI_VARIABLE_DATA, unicodeName));
+                 skip = offsetof(UEFI_VARIABLE_DATA, unicodeName) + vdata->unicodeNameLength * 2;
+ 
+                 assert(record->firmware_payload_size >= skip);
+diff --git a/src/test/test-hexdecoct.c b/src/test/test-hexdecoct.c
+--- a/src/test/test-hexdecoct.c
++++ b/src/test/test-hexdecoct.c
+@@ -348,6 +348,27 @@ static void test_base64_append_one(char
+ TEST(base64_append) {
+         _cleanup_free_ char *buf = NULL;
+         size_t len = 0;
++        ssize_t n;
++
++        /* small output widths must not underflow */
++        n = base64_append(&buf, /* plen= */ 0, "f", 1, /* indent= */ 0, 1);
++        assert_se(n >= 0);
++        assert_se((size_t) n == strlen_ptr(buf));
++        assert_se(streq_ptr(buf, "Z\n g\n =\n ="));
++        buf = mfree(buf);
++
++        n = base64_append(&buf, /* plen= */ 0, "f", 1, 8, 8);
++        assert_se(n >= 0);
++        assert_se((size_t) n == strlen_ptr(buf));
++        assert_se(streq_ptr(buf, "Z\n        g\n        =\n        ="));
++        buf = mfree(buf);
++
++        assert_se(buf = strdup("ab"));
++        n = base64_append(&buf, 2, "f", 1, 8, 8);
++        assert_se(n >= 0);
++        assert_se((size_t) n == strlen_ptr(buf));
++        assert_se(streq_ptr(buf, "ab\n        Z\n        g\n        =\n        ="));
++        buf = mfree(buf);
+ 
+         test_base64_append_one(&buf, &len, "", NULL);
+         test_base64_append_one(&buf, &len, "f",
+diff --git a/src/test/test-parse-util.c b/src/test/test-parse-util.c
+--- a/src/test/test-parse-util.c
++++ b/src/test/test-parse-util.c
+@@ -523,6 +523,9 @@ TEST(safe_atou16) {
+         r = safe_atou16("  -1", &l);
+         assert_se(r == -ERANGE);
+ 
++        r = safe_atou16("\v-1", &l);
++        assert_se(r == -ERANGE);
++
+         r = safe_atou16("junk", &l);
+         assert_se(r == -EINVAL);
+ 
+@@ -665,6 +668,18 @@ TEST(safe_atou64) {
+         r = safe_atou64("  -1", &l);
+         assert_se(r == -ERANGE);
+ 
++        r = safe_atou64("\v-1", &l);
++        assert_se(r == -ERANGE);
++
++        r = safe_atou64("\f-1", &l);
++        assert_se(r == -ERANGE);
++
++        r = safe_atollu_full("\v5", SAFE_ATO_REFUSE_LEADING_WHITESPACE, (unsigned long long*) &l);
++        assert_se(r == -EINVAL);
++
++        r = safe_atollu_full("\f5", SAFE_ATO_REFUSE_LEADING_WHITESPACE, (unsigned long long*) &l);
++        assert_se(r == -EINVAL);
++
+         r = safe_atou64("junk", &l);
+         assert_se(r == -EINVAL);
+ 
+diff --git a/src/test/test-unit-name.c b/src/test/test-unit-name.c
+--- a/src/test/test-unit-name.c
++++ b/src/test/test-unit-name.c
+@@ -409,6 +409,13 @@ TEST_RET(unit_printf, .sd_booted = true)
+         expect(u, "%r", "/cgroup-root/app.slice");
+         expect(u, "%R", "/cgroup-root");
+ 
++        /* empty last component */
++        assert_se(u = unit_new(m, sizeof(Service)));
++        assert_se(unit_add_name(u, "-.service") == 0);
++
++        expect(u, "%j", "");
++        expect(u, "%J", "");
++
+         /* templated */
+         assert_se(u = unit_new(m, sizeof(Service)));
+         assert_se(unit_add_name(u, "blah@foo-foo.service") == 0);
+diff --git a/src/test/test-user-util.c b/src/test/test-user-util.c
+--- a/src/test/test-user-util.c
++++ b/src/test/test-user-util.c
+@@ -103,6 +103,12 @@ TEST(parse_uid) {
+         assert_se(r == -EINVAL);
+         assert_se(uid == 100);
+ 
++        r = parse_uid("\v1234", &uid);
++        assert_se(r == -EINVAL);
++
++        r = parse_uid("\f1234", &uid);
++        assert_se(r == -EINVAL);
++
+         r = parse_uid("01234", &uid);
+         assert_se(r == -EINVAL);
+         assert_se(uid == 100);

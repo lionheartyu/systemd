@@ -1,0 +1,669 @@
+From 658bbb5e3e4d84d19865e1567360ff367db000ff Mon Sep 17 00:00:00 2001
+From: Lennart Poettering <lennart@poettering.net>
+Date: Fri, 4 Dec 2026 18:42:49 +0100
+Subject: [PATCH] core: refuse control characters in unit descriptions and IO
+ device paths
+
+Unit descriptions are free-form text, but they end up in line-based
+formats such as unit file drop-ins and serialization data. Hence, refuse
+descriptions containing control characters (newlines in particular) or
+invalid UTF-8, both in unit_set_description() itself and early in the
+D-Bus and Varlink property setters, so that the requests fail cleanly.
+
+Route all other places that set a unit description through
+unit_set_description() too, so that the rule holds everywhere. Mount and
+swap units escape their paths for the description, so that it is always
+valid. Where the description is derived from unit names, socket peers,
+device properties or specifier expansion in unit files, log and leave the
+description unset if it is not valid, since it is merely decorative, so
+that such units still load.
+
+Similarly, refuse control characters in device paths passed to the IO*
+cgroup properties and in the BPF/IP filter program paths.
+
+Index: repo/src/core/dbus-cgroup.c
+===================================================================
+--- repo.orig/src/core/dbus-cgroup.c
++++ repo/src/core/dbus-cgroup.c
+@@ -26,6 +26,7 @@
+ #include "path-util.h"
+ #include "percent-util.h"
+ #include "socket-util.h"
++#include "unit.h"
+ 
+ BUS_DEFINE_PROPERTY_GET(bus_property_get_tasks_max, "t", CGroupTasksMax, cgroup_tasks_max_resolve);
+ BUS_DEFINE_PROPERTY_GET_ENUM(bus_property_get_cgroup_pressure_watch, cgroup_pressure_watch, CGroupPressureWatch);
+@@ -654,6 +655,8 @@ static int bus_cgroup_set_transient_prop
+                         if (r == 0)
+                                 break;
+ 
++                        if (!unit_description_is_valid(path))
++                                return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Path specified in %s= contains invalid characters.", name);
+                         if (!path_is_normalized(path) || !path_is_absolute(path))
+                                 return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "%s= expects a normalized absolute path.", name);
+ 
+@@ -727,6 +730,12 @@ static int bus_cgroup_set_transient_prop
+                                                 "%s expects a valid BPF attach type, got '%s'.",
+                                                 name, a);
+ 
++                        if (!unit_description_is_valid(p))
++                                return sd_bus_error_setf(
++                                                error,
++                                                SD_BUS_ERROR_INVALID_ARGS,
++                                                "Path specified in %s= contains invalid characters.",
++                                                name);
+                         if (!path_is_normalized(p) || !path_is_absolute(p))
+                                 return sd_bus_error_setf(
+                                                 error,
+@@ -1389,6 +1398,8 @@ int bus_cgroup_set_property(
+ 
+                 while ((r = sd_bus_message_read(message, "(st)", &path, &u64)) > 0) {
+ 
++                        if (!unit_description_is_valid(path))
++                                return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Path specified in %s= contains invalid characters.", name);
+                         if (!path_is_normalized(path))
+                                 return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Path '%s' specified in %s= is not normalized.", name, path);
+ 
+@@ -1472,6 +1483,8 @@ int bus_cgroup_set_property(
+ 
+                 while ((r = sd_bus_message_read(message, "(st)", &path, &weight)) > 0) {
+ 
++                        if (!unit_description_is_valid(path))
++                                return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Path specified in %s= contains invalid characters.", name);
+                         if (!path_is_normalized(path))
+                                 return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Path '%s' specified in %s= is not normalized.", name, path);
+ 
+@@ -1549,6 +1562,8 @@ int bus_cgroup_set_property(
+ 
+                 while ((r = sd_bus_message_read(message, "(st)", &path, &target)) > 0) {
+ 
++                        if (!unit_description_is_valid(path))
++                                return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Path specified in %s= contains invalid characters.", name);
+                         if (!path_is_normalized(path))
+                                 return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Path '%s' specified in %s= is not normalized.", name, path);
+ 
+Index: repo/src/core/dbus-unit.c
+===================================================================
+--- repo.orig/src/core/dbus-unit.c
++++ repo/src/core/dbus-unit.c
+@@ -1937,6 +1937,9 @@ static int bus_unit_set_live_property(
+                 if (r < 0)
+                         return r;
+ 
++                if (!unit_description_is_valid(d))
++                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "%s= contains control characters or invalid UTF-8, refusing.", name);
++
+                 if (!UNIT_WRITE_FLAGS_NOOP(flags)) {
+                         r = unit_set_description(u, d);
+                         if (r < 0)
+Index: repo/src/core/device.c
+===================================================================
+--- repo.orig/src/core/device.c
++++ repo/src/core/device.c
+@@ -157,9 +157,18 @@ static int device_load(Unit *u) {
+         if (!u->description) {
+                 /* Generate a description based on the path, to be used until the device is initialized
+                    properly */
+-                r = unit_name_to_path(u->id, &u->description);
++                _cleanup_free_ char *path = NULL;
++
++                r = unit_name_to_path(u->id, &path);
+                 if (r < 0)
+                         log_unit_debug_errno(u, r, "Failed to unescape name: %m");
++                else {
++                        r = unit_set_description(u, path);
++                        if (r == -ENOMEM)
++                                return r;
++                        if (r < 0)
++                                log_unit_warning_errno(u, r, "Failed to set unit description, ignoring: %m");
++                }
+         }
+ 
+         return 0;
+@@ -531,8 +540,10 @@ static int device_update_description(Uni
+         }
+ 
+         r = unit_set_description(u, desc);
++        if (r == -ENOMEM)
++                return log_oom();
+         if (r < 0)
+-                return log_unit_error_errno(u, r, "Failed to set device description: %m");
++                log_unit_warning_errno(u, r, "Failed to set unit description, ignoring: %m");
+ 
+         return 0;
+ }
+Index: repo/src/core/load-fragment-gperf.gperf.in
+===================================================================
+--- repo.orig/src/core/load-fragment-gperf.gperf.in
++++ repo/src/core/load-fragment-gperf.gperf.in
+@@ -285,7 +285,7 @@ struct ConfigPerfItem;
+ %struct-type
+ %includes
+ %%
+-Unit.Description,                        config_parse_unit_string_printf,             0,                                  offsetof(Unit, description)
++Unit.Description,                        config_parse_unit_description,               0,                                  0
+ Unit.Documentation,                      config_parse_documentation,                  0,                                  offsetof(Unit, documentation)
+ Unit.SourcePath,                         config_parse_unit_path_printf,               0,                                  offsetof(Unit, source_path)
+ Unit.Requires,                           config_parse_unit_deps,                      UNIT_REQUIRES,                      0
+Index: repo/src/core/load-fragment.c
+===================================================================
+--- repo.orig/src/core/load-fragment.c
++++ repo/src/core/load-fragment.c
+@@ -362,6 +362,43 @@ int config_parse_unit_string_printf(
+         return config_parse_string(unit, filename, line, section, section_line, lvalue, ltype, k, data, userdata);
+ }
+ 
++int config_parse_unit_description(
++                const char *unit,
++                const char *filename,
++                unsigned line,
++                const char *section,
++                unsigned section_line,
++                const char *lvalue,
++                int ltype,
++                const char *rvalue,
++                void *data,
++                void *userdata) {
++
++        _cleanup_free_ char *k = NULL;
++        Unit *u = ASSERT_PTR(userdata);
++        int r;
++
++        assert(filename);
++        assert(lvalue);
++        assert(rvalue);
++
++        r = unit_full_printf(u, rvalue, &k);
++        if (r < 0) {
++                log_syntax(unit, LOG_WARNING, filename, line, r, "Failed to resolve unit specifiers in '%s', ignoring: %m", rvalue);
++                return 0;
++        }
++
++        r = unit_set_description(u, k);
++        if (r == -ENOMEM)
++                return log_oom();
++        if (r < 0) {
++                _cleanup_free_ char *escaped = cescape(k);
++                log_syntax(unit, LOG_WARNING, filename, line, r, "Unit description contains control characters or invalid UTF-8, ignoring: %s", strna(escaped));
++        }
++
++        return 0;
++}
++
+ int config_parse_reboot_parameter(
+                 const char *unit,
+                 const char *filename,
+@@ -6352,6 +6389,7 @@ void unit_dump_config_items(FILE *f) {
+                 { config_parse_exec_mount_propagation_flag,
+                                                       "MOUNTFLAG" },
+                 { config_parse_unit_string_printf,    "STRING" },
++                { config_parse_unit_description,      "STRING" },
+                 { config_parse_trigger_unit,          "UNIT" },
+                 { config_parse_timer,                 "TIMER" },
+                 { config_parse_path_spec,             "PATH" },
+Index: repo/src/core/load-fragment.h
+===================================================================
+--- repo.orig/src/core/load-fragment.h
++++ repo/src/core/load-fragment.h
+@@ -23,6 +23,7 @@ void unit_dump_config_items(FILE *f);
+ CONFIG_PARSER_PROTOTYPE(config_parse_unit_deps);
+ CONFIG_PARSER_PROTOTYPE(config_parse_obsolete_unit_deps);
+ CONFIG_PARSER_PROTOTYPE(config_parse_unit_string_printf);
++CONFIG_PARSER_PROTOTYPE(config_parse_unit_description);
+ CONFIG_PARSER_PROTOTYPE(config_parse_reboot_parameter);
+ CONFIG_PARSER_PROTOTYPE(config_parse_unit_strv_printf);
+ CONFIG_PARSER_PROTOTYPE(config_parse_unit_path_printf);
+Index: repo/src/core/mount.c
+===================================================================
+--- repo.orig/src/core/mount.c
++++ repo/src/core/mount.c
+@@ -692,7 +692,7 @@ static int mount_add_extras(Mount *m) {
+         path_simplify(m->where);
+ 
+         if (!u->description) {
+-                r = unit_set_description(u, m->where);
++                r = unit_set_description_escaped(u, m->where);
+                 if (r < 0)
+                         return r;
+         }
+@@ -716,11 +716,11 @@ static int mount_add_extras(Mount *m) {
+         return 0;
+ }
+ 
+-static void mount_load_root_mount(Unit *u) {
++static int mount_load_root_mount(Unit *u) {
+         assert(u);
+ 
+         if (!unit_has_name(u, SPECIAL_ROOT_MOUNT))
+-                return;
++                return 0;
+ 
+         u->perpetual = true;
+         u->default_dependencies = false;
+@@ -730,7 +730,9 @@ static void mount_load_root_mount(Unit *
+         MOUNT(u)->exec_context.std_input = EXEC_INPUT_NULL;
+ 
+         if (!u->description)
+-                u->description = strdup("Root Mount");
++                return unit_set_description(u, "Root Mount");
++
++        return 0;
+ }
+ 
+ static int mount_load(Unit *u) {
+@@ -741,7 +743,9 @@ static int mount_load(Unit *u) {
+         assert(u);
+         assert(u->load_state == UNIT_STUB);
+ 
+-        mount_load_root_mount(u);
++        r = mount_load_root_mount(u);
++        if (r < 0)
++                return r;
+ 
+         bool fragment_optional = m->from_proc_self_mountinfo || u->perpetual;
+         r = unit_load_fragment_and_dropin(u, !fragment_optional);
+Index: repo/src/core/scope.c
+===================================================================
+--- repo.orig/src/core/scope.c
++++ repo/src/core/scope.c
+@@ -139,6 +139,8 @@ static int scope_verify(Scope *s) {
+ }
+ 
+ static int scope_load_init_scope(Unit *u) {
++        int r;
++
+         assert(u);
+ 
+         if (!unit_has_name(u, SPECIAL_INIT_SCOPE))
+@@ -153,8 +155,11 @@ static int scope_load_init_scope(Unit *u
+         u->default_dependencies = false;
+ 
+         /* Prettify things, if we can. */
+-        if (!u->description)
+-                u->description = strdup("System and Service Manager");
++        if (!u->description) {
++                r = unit_set_description(u, "System and Service Manager");
++                if (r < 0)
++                        return r;
++        }
+         if (!u->documentation)
+                 (void) strv_extend(&u->documentation, "man:systemd(1)");
+ 
+Index: repo/src/core/service.c
+===================================================================
+--- repo.orig/src/core/service.c
++++ repo/src/core/service.c
+@@ -4756,19 +4756,19 @@ int service_set_socket_fd(
+                 return -EAGAIN;
+ 
+         if (getpeername_pretty(fd, true, &peer_text) >= 0) {
++                _cleanup_free_ char *a = NULL;
+ 
+                 if (UNIT(s)->description) {
+-                        _cleanup_free_ char *a = NULL;
+-
+                         a = strjoin(UNIT(s)->description, " (", peer_text, ")");
+                         if (!a)
+                                 return -ENOMEM;
++                }
+ 
+-                        r = unit_set_description(UNIT(s), a);
+-                }  else
+-                        r = unit_set_description(UNIT(s), peer_text);
+-                if (r < 0)
++                r = unit_set_description(UNIT(s), a ?: peer_text);
++                if (r == -ENOMEM)
+                         return r;
++                if (r < 0)
++                        log_unit_warning_errno(UNIT(s), r, "Failed to set unit description, ignoring: %m");
+         }
+ 
+         r = unit_add_two_dependencies(UNIT(sock), UNIT_BEFORE, UNIT_TRIGGERS, UNIT(s), false, UNIT_DEPENDENCY_IMPLICIT);
+Index: repo/src/core/slice.c
+===================================================================
+--- repo.orig/src/core/slice.c
++++ repo/src/core/slice.c
+@@ -107,6 +107,8 @@ static int slice_verify(Slice *s) {
+ }
+ 
+ static int slice_load_root_slice(Unit *u) {
++        int r;
++
+         assert(u);
+ 
+         if (!unit_has_name(u, SPECIAL_ROOT_SLICE))
+@@ -119,8 +121,11 @@ static int slice_load_root_slice(Unit *u
+ 
+         u->default_dependencies = false;
+ 
+-        if (!u->description)
+-                u->description = strdup("Root Slice");
++        if (!u->description) {
++                r = unit_set_description(u, "Root Slice");
++                if (r < 0)
++                        return r;
++        }
+         if (!u->documentation)
+                 u->documentation = strv_new("man:systemd.special(7)");
+ 
+@@ -128,6 +133,8 @@ static int slice_load_root_slice(Unit *u
+ }
+ 
+ static int slice_load_system_slice(Unit *u) {
++        int r;
++
+         assert(u);
+ 
+         if (!MANAGER_IS_SYSTEM(u->manager))
+@@ -142,8 +149,11 @@ static int slice_load_system_slice(Unit
+ 
+         u->default_dependencies = false;
+ 
+-        if (!u->description)
+-                u->description = strdup("System Slice");
++        if (!u->description) {
++                r = unit_set_description(u, "System Slice");
++                if (r < 0)
++                        return r;
++        }
+         if (!u->documentation)
+                 u->documentation = strv_new("man:systemd.special(7)");
+ 
+@@ -188,8 +198,17 @@ static int slice_load(Unit *u) {
+                 _cleanup_free_ char *tmp = NULL;
+ 
+                 r = unit_name_to_path(u->id, &tmp);
+-                if (r >= 0)  /* Failure is ignored… */
+-                        u->description = strjoin("Slice ", tmp);
++                if (r >= 0) { /* Failure is ignored… */
++                        _cleanup_free_ char *d = strjoin("Slice ", tmp);
++                        if (!d)
++                                return -ENOMEM;
++
++                        r = unit_set_description(u, d);
++                        if (r == -ENOMEM)
++                                return r;
++                        if (r < 0)
++                                log_unit_warning_errno(u, r, "Failed to set unit description, ignoring: %m");
++                }
+         }
+ 
+         return slice_verify(s);
+Index: repo/src/core/swap.c
+===================================================================
+--- repo.orig/src/core/swap.c
++++ repo/src/core/swap.c
+@@ -316,7 +316,7 @@ static int swap_add_extras(Swap *s) {
+         path_simplify(s->what);
+ 
+         if (!UNIT(s)->description) {
+-                r = unit_set_description(UNIT(s), s->what);
++                r = unit_set_description_escaped(UNIT(s), s->what);
+                 if (r < 0)
+                         return r;
+         }
+Index: repo/src/core/unit.c
+===================================================================
+--- repo.orig/src/core/unit.c
++++ repo/src/core/unit.c
+@@ -31,6 +31,7 @@
+ #include "fileio-label.h"
+ #include "fileio.h"
+ #include "format-util.h"
++#include "hexdecoct.h"
+ #include "id128-util.h"
+ #include "install.h"
+ #include "iovec-util.h"
+@@ -61,6 +62,7 @@
+ #include "unit-name.h"
+ #include "unit.h"
+ #include "user-util.h"
++#include "utf8.h"
+ #include "virt.h"
+ #if BPF_FRAMEWORK
+ #include "bpf-link.h"
+@@ -375,11 +377,81 @@ int unit_choose_id(Unit *u, const char *
+         return 0;
+ }
+ 
++bool unit_description_is_valid(const char *description) {
++        /* Descriptions are free-form human readable text, but end up in unit files and other line-based
++         * formats. Hence, refuse control characters (newlines in particular) and invalid UTF-8. Empty or
++         * NULL means "unset" and is OK. Quotes, backslashes and glob characters are fine, as they are
++         * meaningful in descriptions. */
++        if (!description)
++                return true;
++
++        for (const char *p = description; *p; ) {
++                int l;
++
++                l = utf8_encoded_valid_unichar(p, SIZE_MAX);
++                if (l < 0)
++                        return false;
++
++                if (!utf8_is_printable(p, l) || IN_SET(*p, '\t', '\n'))
++                        return false;
++
++                p += l;
++        }
++
++        return true;
++}
++
++static char *unit_escape_description(const char *s) {
++        char *e, *p;
++
++        assert(s);
++
++        /* Escapes control characters (including TAB and LF) and invalid UTF-8, so that the result is always
++         * a valid description. Unlike utf8_escape_non_printable_full() this does not pass TAB and LF through,
++         * as descriptions are destined for line-based formats. */
++
++        e = new(char, strlen(s) * 4 + 1);
++        if (!e)
++                return NULL;
++
++        p = e;
++        for (const char *t = s; *t; ) {
++                int l;
++
++                l = utf8_encoded_valid_unichar(t, SIZE_MAX);
++                if (l < 0) {
++                        p = mempcpy(p, UTF8_REPLACEMENT_CHARACTER, strlen(UTF8_REPLACEMENT_CHARACTER));
++                        t++;
++                        continue;
++                }
++
++                if (utf8_is_printable(t, l) && !IN_SET(*t, '\t', '\n')) {
++                        p = mempcpy(p, t, l);
++                        t += l;
++                        continue;
++                }
++
++                for (int i = 0; i < l; i++) {
++                        *(p++) = '\\';
++                        *(p++) = 'x';
++                        *(p++) = hexchar((unsigned char) *t >> 4);
++                        *(p++) = hexchar((unsigned char) *t);
++                        t++;
++                }
++        }
++
++        *p = '\0';
++        return e;
++}
++
+ int unit_set_description(Unit *u, const char *description) {
+         int r;
+ 
+         assert(u);
+ 
++        if (!unit_description_is_valid(description))
++                return -EINVAL;
++
+         r = free_and_strdup(&u->description, empty_to_null(description));
+         if (r < 0)
+                 return r;
+@@ -389,6 +461,22 @@ int unit_set_description(Unit *u, const
+         return 0;
+ }
+ 
++int unit_set_description_escaped(Unit *u, const char *s) {
++        _cleanup_free_ char *e = NULL;
++
++        assert(u);
++        assert(s);
++
++        /* Sets the description from an arbitrary string, for example a file system path read from the
++         * kernel, escaping control characters and invalid UTF-8 so that the result is always valid. */
++
++        e = unit_escape_description(s);
++        if (!e)
++                return -ENOMEM;
++
++        return unit_set_description(u, e);
++}
++
+ static bool unit_success_failure_handler_has_jobs(Unit *unit) {
+         Unit *other;
+ 
+Index: repo/src/core/unit.h
+===================================================================
+--- repo.orig/src/core/unit.h
++++ repo/src/core/unit.h
+@@ -858,7 +858,9 @@ int unit_add_two_dependencies_by_name(Un
+ int unit_add_exec_dependencies(Unit *u, ExecContext *c);
+ 
+ int unit_choose_id(Unit *u, const char *name);
++bool unit_description_is_valid(const char *description) _pure_;
+ int unit_set_description(Unit *u, const char *description);
++int unit_set_description_escaped(Unit *u, const char *s);
+ 
+ void unit_release_resources(Unit *u);
+ 
+Index: repo/src/test/test-core-unit.c
+===================================================================
+--- repo.orig/src/test/test-core-unit.c
++++ repo/src/test/test-core-unit.c
+@@ -99,6 +99,23 @@ static void test_unit_concat_strv_one(
+         assert_se(streq(d, expected_c));
+ }
+ 
++TEST(unit_description_is_valid) {
++        assert_se(unit_description_is_valid(/* description= */ NULL));
++        assert_se(unit_description_is_valid(""));
++        assert_se(unit_description_is_valid("Foo Bar"));
++        assert_se(unit_description_is_valid("\"Foo\" \\Bar\\ – ünïcödé * ?"));
++        assert_se(unit_description_is_valid("\\x5c"));
++        assert_se(unit_description_is_valid("foo\\"));
++        assert_se(unit_description_is_valid("\\"));
++
++        assert_se(!unit_description_is_valid("foo\nbar"));
++        assert_se(!unit_description_is_valid("foo\rbar"));
++        assert_se(!unit_description_is_valid("foo\tbar"));
++        assert_se(!unit_description_is_valid("foo\x1b[0m"));
++        assert_se(!unit_description_is_valid("foo\x7f"));
++        assert_se(!unit_description_is_valid("\xff"));
++}
++
+ TEST(unit_concat_strv) {
+         test_unit_concat_strv_one(STRV_MAKE("a", "b", "c"),
+                                   "\"a\" \"b\" \"c\"",
+Index: repo/src/test/test-load-fragment.c
+===================================================================
+--- repo.orig/src/test/test-load-fragment.c
++++ repo/src/test/test-load-fragment.c
+@@ -1154,6 +1154,59 @@ TEST(config_parse_open_file) {
+         assert_se(!of);
+ }
+ 
++TEST(config_parse_unit_description) {
++        _cleanup_(manager_freep) Manager *m = NULL;
++        _cleanup_(unit_freep) Unit *u = NULL;
++        int r;
++
++        r = manager_new(RUNTIME_SCOPE_USER, MANAGER_TEST_RUN_MINIMAL, &m);
++        if (manager_errno_skip_test(r)) {
++                log_notice_errno(r, "Skipping test: manager_new: %m");
++                return;
++        }
++
++        assert_se(r >= 0);
++        assert_se(manager_startup(m, /* serialization= */ NULL, /* fds= */ NULL, /* root= */ NULL) >= 0);
++
++        assert_se(u = unit_new(m, sizeof(Service)));
++        assert_se(unit_add_name(u, "foobar.service") >= 0);
++
++        assert_se(config_parse_unit_description(
++                                  /* unit= */ NULL, "fake", 1, "section", 1,
++                                  "Description", /* ltype= */ 0, "\"Foo\" \\Bar\\ – ünïcödé",
++                                  /* data= */ NULL, u) >= 0);
++        assert_se(streq(u->description, "\"Foo\" \\Bar\\ – ünïcödé"));
++
++        assert_se(config_parse_unit_description(
++                                  /* unit= */ NULL, "fake", 1, "section", 1,
++                                  "Description", /* ltype= */ 0, "Unit %n",
++                                  /* data= */ NULL, u) >= 0);
++        assert_se(streq(u->description, "Unit foobar.service"));
++
++        /* Invalid values are ignored, and the old description is kept */
++        FOREACH_STRING(s, "foo\tbar", "foo\x1b[0m", "\xff")
++                assert_se(config_parse_unit_description(
++                                                  /* unit= */ NULL, "fake", 1, "section", 1,
++                                                  "Description", /* ltype= */ 0, s,
++                                                  /* data= */ NULL, u) >= 0);
++        assert_se(streq(u->description, "Unit foobar.service"));
++
++        /* The empty string resets the description */
++        assert_se(config_parse_unit_description(
++                                  /* unit= */ NULL, "fake", 1, "section", 1,
++                                  "Description", /* ltype= */ 0, "",
++                                  /* data= */ NULL, u) >= 0);
++        assert_se(!u->description);
++
++        /* Descriptions derived from arbitrary strings (such as mount points) are escaped */
++        assert_se(unit_set_description_escaped(u, "/mnt/a\tb\nc\x1b\xff/ü") >= 0);
++        assert_se(streq(u->description, "/mnt/a\\x09b\\x0ac\\x1b\xef\xbf\xbd/ü"));
++        assert_se(unit_description_is_valid(u->description));
++
++        assert_se(unit_set_description_escaped(u, "/foo\\bar") >= 0);
++        assert_se(streq(u->description, "/foo\\bar"));
++}
++
+ static int intro(void) {
+         if (enter_cgroup_subroot(NULL) == -ENOMEDIUM)
+                 return log_tests_skipped("cgroupfs not available");
+Index: repo/test/units/testsuite-26.sh
+===================================================================
+--- repo.orig/test/units/testsuite-26.sh
++++ repo/test/units/testsuite-26.sh
+@@ -213,6 +213,29 @@ grep -r "CPUQuota=10%" "/run/systemd/sys
+ systemctl revert "$UNIT_NAME"
+ (! grep -r "CPUAccounting=" "/run/systemd/system.control/${UNIT_NAME}.d/")
+ (! grep -r "CPUQuota=" "/run/systemd/system.control/${UNIT_NAME}.d/")
++# Control characters in free-form strings are refused, and nothing is written to disk
++(! systemctl set-property "$UNIT_NAME" Description=$'foo\nbar')
++(! systemctl set-property --runtime "$UNIT_NAME" Description=$'foo\tbar')
++(! busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
++        SetUnitProperties 'sba(sv)' "$UNIT_NAME" false 1 IOReadBandwidthMax 'a(st)' 1 $'/dev/null\nfoo' 1000000)
++(! busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
++        SetUnitProperties 'sba(sv)' "$UNIT_NAME" false 1 IODeviceWeight 'a(st)' 1 $'/dev/null\r' 100)
++(! busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
++        SetUnitProperties 'sba(sv)' "$UNIT_NAME" false 1 IODeviceLatencyTargetUSec 'a(st)' 1 $'/dev/null\nfoo' 1000)
++(! systemd-run --wait -p IPIngressFilterPath=$'/sys/fs/bpf/a\nb' true)
++(! systemd-run --wait -p IPEgressFilterPath=$'/sys/fs/bpf/a\tb' true)
++(! systemd-run --wait -p BPFProgram=ingress:$'/sys/fs/bpf/a\nb' true)
++(! grep -r "Description=" "/etc/systemd/system.control/${UNIT_NAME}.d/")
++(! grep -r "IOReadBandwidthMax=" "/etc/systemd/system.control/${UNIT_NAME}.d/")
++(! grep -r "IODeviceWeight=" "/etc/systemd/system.control/${UNIT_NAME}.d/")
++(! grep -r "IODeviceLatencyTargetSec=" "/etc/systemd/system.control/${UNIT_NAME}.d/")
++(! grep -r "Description=" "/run/systemd/system.control/${UNIT_NAME}.d/")
++(! systemd-run --wait -p Description=$'foo\nbar' true)
++# Quotes, backslashes and non-ASCII characters remain fine
++systemctl set-property --runtime "$UNIT_NAME" Description='"foo" \bar\ – baz'
++systemctl daemon-reload
++assert_eq "$(systemctl show -P Description "$UNIT_NAME")" '"foo" \bar\ – baz'
++systemctl revert "$UNIT_NAME"
+ 
+ # Failed-unit related tests
+ (! systemd-run --wait --unit "failed.service" /bin/false)

@@ -1,0 +1,553 @@
+From e0f4e3ae3c8ffeed394d0d0cc2273ce7e4c9fcf3 Mon Sep 17 00:00:00 2001
+From: Lennart Poettering <lennart@poettering.net>
+Date: Mon, 14 Dec 2026 22:16:17 +0100
+Subject: [PATCH] resolved: don't disable TCP listeners if we fail to set up a
+ stream
+
+If dns_stream_new() fails for an incoming TCP connection on the DNS stub
+or LLMNR listeners (for example because we reached the limit on
+concurrent streams), we so far returned the error from the I/O event
+source callback. sd-event then turns the listening socket's event source
+off, and we never accept a connection on it again. The same happened if
+accept4() failed with a non-transient error such as EMFILE.
+
+Let's handle this gracefully instead: close the connection we just
+accepted (if any), log about it (rate limited) and return 0, so that the
+listener stays armed and new connections are accepted again once
+existing streams go away or fds become available again.
+
+Since a connection that we failed to accept stays queued and keeps the
+listening socket readable, also put a rate limit on the listening
+sockets' event sources, so that we don't busy loop in that case. To
+make sure regular load doesn't hit that limit, accept a batch of
+pending connections per wakeup instead of just one.
+
+===================================================================
+--- a/src/resolve/resolved-dns-stream.c
++++ b/src/resolve/resolved-dns-stream.c
+@@ -6,6 +6,7 @@
+ #include "alloc-util.h"
+ #include "fd-util.h"
+ #include "iovec-util.h"
++#include "log.h"
+ #include "macro.h"
+ #include "missing_network.h"
+ #include "resolved-dns-stream.h"
+@@ -15,6 +16,13 @@
+ 
+ #define DNS_QUERIES_PER_STREAM 32
+ 
++/* Rate limit for log messages about incoming TCP connections we had to drop */
++#define DNS_STREAM_LOG_RATELIMIT ((const RateLimit) { .interval = 10 * USEC_PER_SEC, .burst = 5 })
++
++/* Rate limit for the event sources of listening TCP sockets, see dns_stream_listener_set_ratelimit() */
++#define DNS_STREAM_LISTEN_RATELIMIT_INTERVAL_USEC (2 * USEC_PER_SEC)
++#define DNS_STREAM_LISTEN_RATELIMIT_BURST 1000U
++
+ static void dns_stream_stop(DnsStream *s) {
+         assert(s);
+ 
+@@ -637,3 +645,88 @@ int dns_stream_disconnect_all(Manager *m
+ 
+         return 0;
+ }
++
++int dns_stream_listener_set_ratelimit(sd_event_source *s) {
++        assert(s);
++
++        /* Our accept handlers never return errors to sd-event, since that would disable the listener for
++         * good. But if accept() keeps failing (e.g. with EMFILE) the connection stays queued and the socket
++         * stays readable, hence we'd busy loop. Rate limit the event source to avoid that: once the limit
++         * is hit sd-event turns the source off temporarily, and turns it back on when the interval ends.
++         * Under heavy load the limit may still be hit if connections arrive one at a time, but then the
++         * pause only lets the backlog fill up, which dns_stream_accept_batch() then works off in batches. */
++        return sd_event_source_set_ratelimit(
++                        s,
++                        DNS_STREAM_LISTEN_RATELIMIT_INTERVAL_USEC,
++                        DNS_STREAM_LISTEN_RATELIMIT_BURST);
++}
++
++void dns_stream_accept_batch(
++                Manager *m,
++                int listen_fd,
++                DnsStreamType type,
++                DnsStubListenerExtra *stub_listener_extra,
++                int (on_packet)(DnsStream*, DnsPacket*),
++                int (complete)(DnsStream*, int),
++                usec_t timeout_usec) {
++
++        DnsProtocol protocol;
++        const char *what;
++        int r;
++
++        assert(m);
++        assert(listen_fd >= 0);
++        assert(IN_SET(type, DNS_STREAM_STUB, DNS_STREAM_LLMNR_RECV));
++        assert(on_packet);
++
++        if (type == DNS_STREAM_STUB) {
++                protocol = DNS_PROTOCOL_DNS;
++                what = "DNS stub";
++        } else {
++                protocol = DNS_PROTOCOL_LLMNR;
++                what = "LLMNR";
++        }
++
++        /* Accepts a batch of pending connections on a listening TCP socket, so that the event source's rate
++         * limit (see dns_stream_listener_set_ratelimit()) counts wakeups rather than connections. Errors
++         * are logged and otherwise ignored: if the caller propagated them to sd-event, it would disable the
++         * listening socket's event source, and we'd never accept any further connections. */
++
++        for (unsigned i = 0; i < DNS_STREAM_LISTEN_ACCEPT_MAX; i++) {
++                DnsStream *stream;
++                int cfd;
++
++                cfd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK|SOCK_CLOEXEC);
++                if (cfd < 0) {
++                        if (errno == EAGAIN) /* No more pending connections */
++                                return;
++                        if (ERRNO_IS_ACCEPT_AGAIN(errno))
++                                continue;
++
++                        /* If this error persists (e.g. because we ran out of fds) the rate limit on the
++                         * event source makes sure we won't busy loop. */
++                        log_ratelimit_warning_errno(
++                                        errno, DNS_STREAM_LOG_RATELIMIT,
++                                        "Failed to accept %s TCP connection, ignoring: %m", what);
++                        return;
++                }
++
++                r = dns_stream_new(
++                                m, &stream, type, protocol, cfd, /* tfo_address= */ NULL,
++                                on_packet, complete, timeout_usec);
++                if (r < 0) {
++                        /* Just drop this one connection (e.g. because we reached the limit on concurrent
++                         * streams). */
++                        safe_close(cfd);
++                        log_ratelimit_warning_errno(
++                                        r, DNS_STREAM_LOG_RATELIMIT,
++                                        "Failed to create %s TCP stream, dropping connection: %m", what);
++                        continue;
++                }
++
++                stream->stub_listener_extra = stub_listener_extra;
++
++                /* We let the reference to the stream dangle here, it will be dropped later by the complete
++                 * callback (or the default one, if none is set). */
++        }
++}
+===================================================================
+--- a/src/resolve/resolved-dns-stream.h
++++ b/src/resolve/resolved-dns-stream.h
+@@ -27,6 +27,9 @@ typedef struct DnsStubListenerExtra DnsS
+ /* Once connections are established apply this timeout once nothing happens anymore */
+ #define DNS_STREAM_ESTABLISHED_TIMEOUT_USEC (10 * USEC_PER_SEC)
+ 
++/* How many incoming connections to accept at most per wakeup of a listening TCP socket */
++#define DNS_STREAM_LISTEN_ACCEPT_MAX 64U
++
+ typedef enum DnsStreamType {
+         DNS_STREAM_LOOKUP,        /* Outgoing connection to a classic DNS server */
+         DNS_STREAM_LLMNR_SEND,    /* Outgoing LLMNR TCP lookup */
+@@ -127,3 +130,13 @@ static inline bool DNS_STREAM_QUEUED(Dns
+ 
+ void dns_stream_detach(DnsStream *s);
+ int dns_stream_disconnect_all(Manager *m);
++
++int dns_stream_listener_set_ratelimit(sd_event_source *s);
++void dns_stream_accept_batch(
++                Manager *m,
++                int listen_fd,
++                DnsStreamType type,
++                DnsStubListenerExtra *stub_listener_extra,
++                int (on_packet)(DnsStream*, DnsPacket*),
++                int (complete)(DnsStream*, int), /* optional */
++                usec_t timeout_usec);
+===================================================================
+--- a/src/resolve/resolved-dns-stub.c
++++ b/src/resolve/resolved-dns-stub.c
+@@ -1066,28 +1066,11 @@ static int on_dns_stub_stream_packet(Dns
+ }
+ 
+ static int on_dns_stub_stream_internal(sd_event_source *s, int fd, uint32_t revents, Manager *m, DnsStubListenerExtra *l) {
+-        DnsStream *stream;
+-        int cfd, r;
+-
+-        cfd = accept4(fd, NULL, NULL, SOCK_NONBLOCK|SOCK_CLOEXEC);
+-        if (cfd < 0) {
+-                if (ERRNO_IS_ACCEPT_AGAIN(errno))
+-                        return 0;
+-
+-                return -errno;
+-        }
+-
+-        r = dns_stream_new(m, &stream, DNS_STREAM_STUB, DNS_PROTOCOL_DNS, cfd, NULL,
+-                           on_dns_stub_stream_packet, dns_stub_stream_complete, DNS_STREAM_STUB_TIMEOUT_USEC);
+-        if (r < 0) {
+-                safe_close(cfd);
+-                return r;
+-        }
+-
+-        stream->stub_listener_extra = l;
+-
+-        /* We let the reference to the stream dangle here, it will be dropped later by the complete callback. */
+-
++        dns_stream_accept_batch(
++                        m, fd, DNS_STREAM_STUB, l,
++                        on_dns_stub_stream_packet,
++                        dns_stub_stream_complete,
++                        DNS_STREAM_STUB_TIMEOUT_USEC);
+         return 0;
+ }
+ 
+@@ -1146,6 +1129,8 @@ static int manager_dns_stub_fd(
+ 
+         sd_event_source **event_source;
+         _cleanup_close_ int fd = -EBADF;
++        /* Declared after fd, so that it is freed before fd is closed */
++        _cleanup_(sd_event_source_disable_unrefp) sd_event_source *source = NULL;
+         union sockaddr_union sa;
+         int r;
+ 
+@@ -1214,25 +1199,35 @@ static int manager_dns_stub_fd(
+             listen(fd, SOMAXCONN_DELUXE) < 0)
+                 return -errno;
+ 
+-        r = sd_event_add_io(m->event, event_source, fd, EPOLLIN,
++        r = sd_event_add_io(m->event, &source, fd, EPOLLIN,
+                             type == SOCK_DGRAM ? on_dns_stub_packet : on_dns_stub_stream,
+                             m);
+         if (r < 0)
+                 return r;
+ 
+-        r = sd_event_source_set_io_fd_own(*event_source, true);
+-        if (r < 0)
+-                return r;
++        if (type == SOCK_STREAM) {
++                r = dns_stream_listener_set_ratelimit(source);
++                if (r < 0)
++                        return r;
++        }
+ 
+-        (void) sd_event_source_set_description(*event_source,
++        (void) sd_event_source_set_description(source,
+                                                type == SOCK_DGRAM ? "dns-stub-udp" : "dns-stub-tcp");
+ 
++        /* Hand over the fd to the event source only once nothing can fail anymore */
++        r = sd_event_source_set_io_fd_own(source, /* own= */ true);
++        if (r < 0)
++                return r;
++
++        *event_source = TAKE_PTR(source);
+         return TAKE_FD(fd);
+ }
+ 
+ static int manager_dns_stub_fd_extra(Manager *m, DnsStubListenerExtra *l, int type) {
+         _cleanup_free_ char *pretty = NULL;
+         _cleanup_close_ int fd = -EBADF;
++        /* Declared after fd, so that it is freed before fd is closed */
++        _cleanup_(sd_event_source_disable_unrefp) sd_event_source *source = NULL;
+         union sockaddr_union sa;
+         int r;
+ 
+@@ -1306,18 +1301,27 @@ static int manager_dns_stub_fd_extra(Man
+                 goto fail;
+         }
+ 
+-        r = sd_event_add_io(m->event, event_source, fd, EPOLLIN,
++        r = sd_event_add_io(m->event, &source, fd, EPOLLIN,
+                             type == SOCK_DGRAM ? on_dns_stub_packet_extra : on_dns_stub_stream_extra,
+                             l);
+         if (r < 0)
+                 goto fail;
+ 
+-        r = sd_event_source_set_io_fd_own(*event_source, true);
++        if (type == SOCK_STREAM) {
++                r = dns_stream_listener_set_ratelimit(source);
++                if (r < 0)
++                        goto fail;
++        }
++
++        (void) sd_event_source_set_description(source,
++                                               type == SOCK_DGRAM ? "dns-stub-udp-extra" : "dns-stub-tcp-extra");
++
++        /* Hand over the fd to the event source only once nothing can fail anymore */
++        r = sd_event_source_set_io_fd_own(source, /* own= */ true);
+         if (r < 0)
+                 goto fail;
+ 
+-        (void) sd_event_source_set_description(*event_source,
+-                                               type == SOCK_DGRAM ? "dns-stub-udp-extra" : "dns-stub-tcp-extra");
++        *event_source = TAKE_PTR(source);
+ 
+         if (DEBUG_LOGGING) {
+                 (void) in_addr_port_to_string(l->family, &l->address, l->port, &pretty);
+===================================================================
+--- a/src/resolve/resolved-llmnr.c
++++ b/src/resolve/resolved-llmnr.c
+@@ -6,6 +6,7 @@
+ 
+ #include "errno-util.h"
+ #include "fd-util.h"
++#include "resolved-dns-stream.h"
+ #include "resolved-llmnr.h"
+ #include "resolved-manager.h"
+ 
+@@ -297,26 +298,15 @@ static int on_llmnr_stream_packet(DnsStr
+ }
+ 
+ static int on_llmnr_stream(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
+-        DnsStream *stream;
+         Manager *m = userdata;
+-        int cfd, r;
+-
+-        cfd = accept4(fd, NULL, NULL, SOCK_NONBLOCK|SOCK_CLOEXEC);
+-        if (cfd < 0) {
+-                if (ERRNO_IS_ACCEPT_AGAIN(errno))
+-                        return 0;
+-
+-                return -errno;
+-        }
+ 
+         /* We don't configure a "complete" handler here, we rely on the default handler, thus freeing it */
+-        r = dns_stream_new(m, &stream, DNS_STREAM_LLMNR_RECV, DNS_PROTOCOL_LLMNR, cfd, NULL,
+-                           on_llmnr_stream_packet, NULL, DNS_STREAM_DEFAULT_TIMEOUT_USEC);
+-        if (r < 0) {
+-                safe_close(cfd);
+-                return r;
+-        }
+-
++        dns_stream_accept_batch(
++                        m, fd, DNS_STREAM_LLMNR_RECV,
++                        /* stub_listener_extra= */ NULL,
++                        on_llmnr_stream_packet,
++                        /* complete= */ NULL,
++                        DNS_STREAM_DEFAULT_TIMEOUT_USEC);
+         return 0;
+ }
+ 
+@@ -345,6 +335,8 @@ int manager_llmnr_ipv4_tcp_fd(Manager *m
+                 .in.sin_port = htobe16(LLMNR_PORT),
+         };
+         _cleanup_close_ int s = -EBADF;
++        /* Declared after s, so that it is freed before s is closed */
++        _cleanup_(sd_event_source_disable_unrefp) sd_event_source *source = NULL;
+         int r;
+ 
+         assert(m);
+@@ -396,12 +388,17 @@ int manager_llmnr_ipv4_tcp_fd(Manager *m
+         if (r < 0)
+                 return log_error_errno(errno, "LLMNR-IPv4(TCP): Failed to listen the stream: %m");
+ 
+-        r = sd_event_add_io(m->event, &m->llmnr_ipv4_tcp_event_source, s, EPOLLIN, on_llmnr_stream, m);
++        r = sd_event_add_io(m->event, &source, s, EPOLLIN, on_llmnr_stream, m);
+         if (r < 0)
+                 return log_error_errno(r, "LLMNR-IPv4(TCP): Failed to create event source: %m");
+ 
+-        (void) sd_event_source_set_description(m->llmnr_ipv4_tcp_event_source, "llmnr-ipv4-tcp");
++        r = dns_stream_listener_set_ratelimit(source);
++        if (r < 0)
++                return log_error_errno(r, "LLMNR-IPv4(TCP): Failed to set rate limit on event source: %m");
++
++        (void) sd_event_source_set_description(source, "llmnr-ipv4-tcp");
+ 
++        m->llmnr_ipv4_tcp_event_source = TAKE_PTR(source);
+         return m->llmnr_ipv4_tcp_fd = TAKE_FD(s);
+ }
+ 
+@@ -411,6 +408,8 @@ int manager_llmnr_ipv6_tcp_fd(Manager *m
+                 .in6.sin6_port = htobe16(LLMNR_PORT),
+         };
+         _cleanup_close_ int s = -EBADF;
++        /* Declared after s, so that it is freed before s is closed */
++        _cleanup_(sd_event_source_disable_unrefp) sd_event_source *source = NULL;
+         int r;
+ 
+         assert(m);
+@@ -461,11 +460,16 @@ int manager_llmnr_ipv6_tcp_fd(Manager *m
+         if (r < 0)
+                 return log_error_errno(errno, "LLMNR-IPv6(TCP): Failed to listen the stream: %m");
+ 
+-        r = sd_event_add_io(m->event, &m->llmnr_ipv6_tcp_event_source, s, EPOLLIN, on_llmnr_stream, m);
++        r = sd_event_add_io(m->event, &source, s, EPOLLIN, on_llmnr_stream, m);
+         if (r < 0)
+                 return log_error_errno(r, "LLMNR-IPv6(TCP): Failed to create event source: %m");
+ 
+-        (void) sd_event_source_set_description(m->llmnr_ipv6_tcp_event_source, "llmnr-ipv6-tcp");
++        r = dns_stream_listener_set_ratelimit(source);
++        if (r < 0)
++                return log_error_errno(r, "LLMNR-IPv6(TCP): Failed to set rate limit on event source: %m");
++
++        (void) sd_event_source_set_description(source, "llmnr-ipv6-tcp");
+ 
++        m->llmnr_ipv6_tcp_event_source = TAKE_PTR(source);
+         return m->llmnr_ipv6_tcp_fd = TAKE_FD(s);
+ }
+===================================================================
+--- a/src/resolve/test-resolved-stream.c
++++ b/src/resolve/test-resolved-stream.c
+@@ -28,6 +28,7 @@
+ #endif
+ #include "resolved-dns-server.h"
+ #include "resolved-dns-stream.h"
++#include "resolved-dns-stub.h"
+ #include "resolved-manager.h"
+ #include "sd-event.h"
+ #include "sparse-endian.h"
+@@ -329,6 +330,147 @@ static void test_dns_stream(bool tls) {
+         log_info("test-resolved-stream: Finished %s test", tls ? "TLS" : "TCP");
+ }
+ 
++static int connect_to_listener(const union sockaddr_union *sa) {
++        _cleanup_close_ int fd = -EBADF;
++
++        fd = socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, 0);
++        assert_se(fd >= 0);
++        assert_se(connect(fd, &sa->sa, SOCKADDR_LEN(*sa)) >= 0);
++
++        return TAKE_FD(fd);
++}
++
++static void test_dns_stream_accept_batch(void) {
++        _cleanup_(sd_event_unrefp) sd_event *event = NULL;
++        _cleanup_close_ int listen_fd = -EBADF;
++        union sockaddr_union sa = {
++                .in.sin_family = AF_INET,
++                .in.sin_addr.s_addr = htobe32(INADDR_LOOPBACK),
++        };
++        socklen_t salen = sizeof(sa.in);
++        DnsStubListenerExtra extra = {};
++        Manager manager = {};
++        int dropped_fds[DNS_STREAM_LISTEN_ACCEPT_MAX + 3], client_fds[3];
++        char c;
++
++        assert_se(sd_event_new(&event) >= 0);
++        manager.event = event;
++
++        listen_fd = socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0);
++        assert_se(listen_fd >= 0);
++        assert_se(bind(listen_fd, &sa.sa, salen) >= 0);
++        assert_se(listen(listen_fd, SOMAXCONN) >= 0);
++        assert_se(getsockname(listen_fd, &sa.sa, &salen) >= 0);
++
++        /* Pretend we are way above the limit on concurrent streams: pending connections must be accepted
++         * and dropped, at most DNS_STREAM_LISTEN_ACCEPT_MAX per call, and the queue must keep draining. */
++        manager.n_dns_streams[DNS_STREAM_STUB] = 1000;
++
++        for (size_t i = 0; i < ELEMENTSOF(dropped_fds); i++)
++                dropped_fds[i] = connect_to_listener(&sa);
++
++        dns_stream_accept_batch(&manager, listen_fd, DNS_STREAM_STUB, /* stub_listener_extra= */ NULL,
++                                on_stream_packet, on_stream_complete_do_nothing,
++                                DNS_STREAM_DEFAULT_TIMEOUT_USEC);
++
++        assert_se(!manager.dns_streams);
++        assert_se(manager.n_dns_streams[DNS_STREAM_STUB] == 1000U);
++
++        /* Connections are accepted in order: the first batch has been closed, the rest is still queued */
++        for (size_t i = 0; i < ELEMENTSOF(dropped_fds); i++) {
++                assert_se(recv(dropped_fds[i], &c, sizeof(c), MSG_DONTWAIT) == (i < DNS_STREAM_LISTEN_ACCEPT_MAX ? 0 : -1));
++                if (i >= DNS_STREAM_LISTEN_ACCEPT_MAX)
++                        assert_se(errno == EAGAIN);
++        }
++
++        dns_stream_accept_batch(&manager, listen_fd, DNS_STREAM_STUB, /* stub_listener_extra= */ NULL,
++                                on_stream_packet, on_stream_complete_do_nothing,
++                                DNS_STREAM_DEFAULT_TIMEOUT_USEC);
++
++        assert_se(!manager.dns_streams);
++        assert_se(accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC) < 0);
++        assert_se(errno == EAGAIN);
++        for (size_t i = 0; i < ELEMENTSOF(dropped_fds); i++) {
++                assert_se(recv(dropped_fds[i], &c, sizeof(c), 0) == 0);
++                dropped_fds[i] = safe_close(dropped_fds[i]);
++        }
++
++        /* Once we are below the limit again, new connections are accepted again */
++        manager.n_dns_streams[DNS_STREAM_STUB] = 0;
++
++        for (size_t i = 0; i < ELEMENTSOF(client_fds); i++)
++                client_fds[i] = connect_to_listener(&sa);
++
++        dns_stream_accept_batch(&manager, listen_fd, DNS_STREAM_STUB, &extra,
++                                on_stream_packet, on_stream_complete_do_nothing,
++                                DNS_STREAM_DEFAULT_TIMEOUT_USEC);
++
++        assert_se(manager.n_dns_streams[DNS_STREAM_STUB] == ELEMENTSOF(client_fds));
++        assert_se(accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC) < 0);
++        assert_se(errno == EAGAIN);
++        LIST_FOREACH(streams, stream, manager.dns_streams) {
++                assert_se(stream->type == DNS_STREAM_STUB);
++                assert_se(stream->protocol == DNS_PROTOCOL_DNS);
++                assert_se(stream->stub_listener_extra == &extra);
++        }
++
++        /* The accepted streams' references are left dangling for the complete callback, drop them here */
++        while (manager.dns_streams)
++                dns_stream_unref(manager.dns_streams);
++        assert_se(manager.n_dns_streams[DNS_STREAM_STUB] == 0U);
++
++        close_many(client_fds, ELEMENTSOF(client_fds));
++
++        /* LLMNR streams get the LLMNR protocol, and are never associated with a stub listener */
++        for (size_t i = 0; i < ELEMENTSOF(client_fds); i++)
++                client_fds[i] = connect_to_listener(&sa);
++
++        dns_stream_accept_batch(&manager, listen_fd, DNS_STREAM_LLMNR_RECV, /* stub_listener_extra= */ NULL,
++                                on_stream_packet, /* complete= */ NULL,
++                                DNS_STREAM_DEFAULT_TIMEOUT_USEC);
++
++        assert_se(manager.n_dns_streams[DNS_STREAM_LLMNR_RECV] == ELEMENTSOF(client_fds));
++        LIST_FOREACH(streams, stream, manager.dns_streams) {
++                assert_se(stream->type == DNS_STREAM_LLMNR_RECV);
++                assert_se(stream->protocol == DNS_PROTOCOL_LLMNR);
++                assert_se(!stream->stub_listener_extra);
++        }
++
++        while (manager.dns_streams)
++                dns_stream_unref(manager.dns_streams);
++        assert_se(manager.n_dns_streams[DNS_STREAM_LLMNR_RECV] == 0U);
++
++        close_many(client_fds, ELEMENTSOF(client_fds));
++}
++
++static void test_dns_stream_accept_batch_error(void) {
++        _cleanup_(sd_event_unrefp) sd_event *event = NULL;
++        _cleanup_close_ int fd = -EBADF;
++        union sockaddr_union sa = {
++                .in.sin_family = AF_INET,
++                .in.sin_addr.s_addr = htobe32(INADDR_LOOPBACK),
++        };
++        Manager manager = {};
++
++        assert_se(sd_event_new(&event) >= 0);
++        manager.event = event;
++
++        /* accept() on a socket that is not listening fails with EINVAL, i.e. with an error that is not
++         * transient. It must be logged and ignored, without creating a stream. */
++        fd = socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0);
++        assert_se(fd >= 0);
++        assert_se(bind(fd, &sa.sa, sizeof(sa.in)) >= 0);
++        assert_se(accept4(fd, NULL, NULL, SOCK_CLOEXEC) < 0);
++        assert_se(errno == EINVAL);
++
++        dns_stream_accept_batch(&manager, fd, DNS_STREAM_STUB, /* stub_listener_extra= */ NULL,
++                                on_stream_packet, on_stream_complete_do_nothing,
++                                DNS_STREAM_DEFAULT_TIMEOUT_USEC);
++
++        assert_se(!manager.dns_streams);
++        assert_se(manager.n_dns_streams[DNS_STREAM_STUB] == 0U);
++}
++
+ static void try_isolate_network(void) {
+         _cleanup_close_ int socket_fd = -EBADF;
+         int r;
+@@ -384,6 +526,8 @@ int main(int argc, char **argv) {
+         try_isolate_network();
+ 
+         test_dns_stream(false);
++        test_dns_stream_accept_batch();
++        test_dns_stream_accept_batch_error();
+ #if ENABLE_DNS_OVER_TLS
+         if (system("openssl version >/dev/null 2>&1") != 0)
+                 return log_tests_skipped("Skipping TLS test since the 'openssl' command does not seem to be available");

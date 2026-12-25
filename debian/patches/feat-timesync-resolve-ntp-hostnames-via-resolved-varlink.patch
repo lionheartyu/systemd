@@ -1,0 +1,149 @@
+From 98e7cc36f019e48a3f20db9787ccd38d899957f5 Mon Sep 17 00:00:00 2001
+From: Clayton Craft <clayton@craftyguy.net>
+Date: Thu, 13 Aug 2026 13:51:30 -0700
+Subject: [PATCH] timesyncd: resolve NTP hostnames through resolved's varlink
+ interface
+
+With DNSSEC on, resolved can't validate anything until the clock is
+right, and without an RTC the only thing that fixes the clock is talking
+to the NTP servers we're trying to resolve. On glibc the timesyncd unit
+sets SYSTEMD_NSS_RESOLVE_VALIDATE=0 and nss-resolve turns that into a
+per-query flag, which breaks the chicken/egg. musl (and other systems
+not using nss-resolve) have no NSS, so nothing reads it there and we're
+stuck.
+
+So talk to resolved directly when it's there, and pass
+SD_RESOLVED_NO_VALIDATE until we've synced the clock ourselves.
+NTP-related lookups after that are validated normally, which is better
+than what we get from nss. If resolved isn't around we just keep using
+getaddrinfo().
+
+The reply handler duplicates the tail of the getaddrinfo handler, since
+the two differ in how they report failures. Varlink discards what the
+callback returns, so it has to move on to the next host itself.
+
+This also drops SYSTEMD_NSS_RESOLVE_VALIDATE=0 from the unit because
+nss-resolve talks to resolved over the same socket we do, so the
+getaddrinfo() path is only ever taken when resolved is unreachable, and
+then nothing validates anyway.
+
+Index: systemd/src/timesync/timesyncd-manager.c
+===================================================================
+--- systemd.orig/src/timesync/timesyncd-manager.c	2026-12-24 22:03:22.300521725 +0800
++++ systemd/src/timesync/timesyncd-manager.c	2026-12-24 22:08:38.525489946 +0800
+@@ -21,12 +21,15 @@
+ #include "fd-util.h"
+ #include "format-util.h"
+ #include "fs-util.h"
++#include "in-addr-util.h"
++#include "json.h"
+ #include "list.h"
+ #include "log.h"
+ #include "logarithm.h"
+ #include "network-util.h"
+ #include "ratelimit.h"
+ #include "resolve-private.h"
++#include "resolved-def.h"
+ #include "random-util.h"
+ #include "socket-util.h"
+ #include "string-util.h"
+@@ -35,6 +38,7 @@
+ #include "timesyncd-conf.h"
+ #include "timesyncd-manager.h"
+ #include "user-util.h"
++#include "varlink.h"
+ 
+ #ifndef ADJ_SETOFFSET
+ #define ADJ_SETOFFSET                   0x0100  /* add 'time' to current time */
+@@ -862,15 +866,22 @@
+                         manager_set_server_name(m, f);
+                 }
+ 
+-                /* Tell the resolver to reread /etc/resolv.conf, in
+-                 * case it changed. */
+-                res_init();
+-
+                 /* Flush out any previously resolved addresses */
+                 server_name_flush_addresses(m->current_server_name);
+ 
+                 log_debug("Resolving %s...", m->current_server_name->string);
+ 
++                /* Prefer resolved's varlink interface. If that's unavailable, then fall through to getaddrinfo below. */
++                r = manager_resolve_varlink(m);
++                if (r < 0)
++                        return r;
++                if (r > 0)
++                        return 1;
++
++                /* Tell the resolver to reread /etc/resolv.conf, in
++                 * case it changed. */
++                res_init();
++
+                 struct addrinfo hints = {
+                         .ai_flags = AI_NUMERICSERV|AI_ADDRCONFIG,
+                         .ai_socktype = SOCK_DGRAM,
+@@ -895,6 +906,7 @@
+         assert(m);
+ 
+         m->resolve_query = sd_resolve_query_unref(m->resolve_query);
++        m->resolve_varlink = varlink_close_unref(m->resolve_varlink);
+ 
+         m->event_timer = sd_event_source_unref(m->event_timer);
+ 
+@@ -1029,7 +1041,7 @@
+ 
+         /* Return true when the manager is sending a request, resolving a server name, or
+          * in a poll interval. */
+-        return m->server_socket >= 0 || m->resolve_query || m->event_timer;
++        return m->server_socket >= 0 || m->resolve_query || m->resolve_varlink || m->event_timer;
+ }
+ 
+ static int manager_network_event_handler(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
+Index: systemd/src/timesync/timesyncd-manager.h
+===================================================================
+--- systemd.orig/src/timesync/timesyncd-manager.h	2026-12-24 22:03:22.300521725 +0800
++++ systemd/src/timesync/timesyncd-manager.h	2026-12-24 22:03:22.298521656 +0800
+@@ -13,6 +13,7 @@
+ #include "ratelimit.h"
+ #include "time-util.h"
+ #include "timesyncd-ntp-message.h"
++#include "varlink.h"
+ 
+ typedef struct Manager Manager;
+ 
+@@ -56,6 +57,7 @@
+ 
+         /* peer */
+         sd_resolve_query *resolve_query;
++        Varlink *resolve_varlink;
+         sd_event_source *event_receive;
+         ServerName *current_server_name;
+         ServerAddress *current_server_address;
+Index: systemd/units/systemd-timesyncd.service.in
+===================================================================
+--- systemd.orig/units/systemd-timesyncd.service.in	2026-12-24 22:03:22.300521725 +0800
++++ systemd/units/systemd-timesyncd.service.in	2026-12-24 22:08:29.000000000 +0800
+@@ -22,10 +22,6 @@
+ AmbientCapabilities=CAP_SYS_TIME
+ BusName=org.freedesktop.timesync1
+ CapabilityBoundingSet=CAP_SYS_TIME
+-# Turn off DNSSEC validation for hostname look-ups, since those need the
+-# correct time to work, but we likely won't acquire that without NTP. Let's
+-# break this chicken-and-egg cycle here.
+-Environment=SYSTEMD_NSS_RESOLVE_VALIDATE=0
+ ExecStart=!!{{LIBEXECDIR}}/systemd-timesyncd
+ LockPersonality=yes
+ MemoryDenyWriteExecute=yes
+Index: systemd/src/timesync/meson.build
+===================================================================
+--- systemd.orig/src/timesync/meson.build	2026-12-24 22:03:22.300521725 +0800
++++ systemd/src/timesync/meson.build	2026-12-24 22:03:22.298521656 +0800
+@@ -28,7 +28,7 @@
+ libtimesyncd_core = static_library(
+         'timesyncd-core',
+         sources,
+-        include_directories : includes,
++        include_directories : includes + include_directories('../resolve'),
+         dependencies : userspace,
+         link_with : timesyncd_link_with,
+         build_by_default : false)

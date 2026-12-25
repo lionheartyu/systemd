@@ -1,0 +1,773 @@
+From e48149040c7081a73c78470f82ef129610dda6cf Mon Sep 17 00:00:00 2001
+From: Luca Boccassi <luca.boccassi@gmail.com>
+Date: Thu, 5 Nov 2026 15:50:32 +0000
+Subject: [PATCH] cgroup-util: Add get_user_unit_path helpers (#44254)
+
+This is similar to get_user_unit_name, but instead of returning just the
+unit name it returns the full cgroup path up to the user unit.
+
+This also refactors the existing get_unit_path helper, so that the bulk
+of the logic can be shared. Additionally, the refactor means that we
+only duplicate exactly as many bytes as we need, rather than duplicating
+the entire cgroup path (which may be quite long!) and putting a
+null-terminator in the middle of the memory allocation.
+
+Split out from https://github.com/systemd/systemd/pull/43885
+
+Index: b/man/rules/meson.build
+===================================================================
+--- a/man/rules/meson.build
++++ b/man/rules/meson.build
+@@ -827,23 +827,29 @@
+    'sd_peer_get_session',
+    'sd_peer_get_slice',
+    'sd_peer_get_unit',
++   'sd_peer_get_unit_cgroup',
+    'sd_peer_get_user_slice',
+    'sd_peer_get_user_unit',
++   'sd_peer_get_user_unit_cgroup',
+    'sd_pid_get_cgroup',
+    'sd_pid_get_machine_name',
+    'sd_pid_get_session',
+    'sd_pid_get_slice',
+    'sd_pid_get_unit',
++   'sd_pid_get_unit_cgroup',
+    'sd_pid_get_user_slice',
+    'sd_pid_get_user_unit',
++   'sd_pid_get_user_unit_cgroup',
+    'sd_pidfd_get_cgroup',
+    'sd_pidfd_get_machine_name',
+    'sd_pidfd_get_owner_uid',
+    'sd_pidfd_get_session',
+    'sd_pidfd_get_slice',
+    'sd_pidfd_get_unit',
++   'sd_pidfd_get_unit_cgroup',
+    'sd_pidfd_get_user_slice',
+-   'sd_pidfd_get_user_unit'],
++   'sd_pidfd_get_user_unit',
++   'sd_pidfd_get_user_unit_cgroup'],
+   'HAVE_PAM'],
+  ['sd_seat_get_active',
+   '3',
+Index: b/man/sd_pid_get_owner_uid.xml
+===================================================================
+--- a/man/sd_pid_get_owner_uid.xml
++++ b/man/sd_pid_get_owner_uid.xml
+@@ -25,6 +25,8 @@
+     <refname>sd_pid_get_slice</refname>
+     <refname>sd_pid_get_user_slice</refname>
+     <refname>sd_pid_get_cgroup</refname>
++    <refname>sd_pid_get_unit_cgroup</refname>
++    <refname>sd_pid_get_user_unit_cgroup</refname>
+     <refname>sd_pidfd_get_owner_uid</refname>
+     <refname>sd_pidfd_get_session</refname>
+     <refname>sd_pidfd_get_user_unit</refname>
+@@ -33,6 +35,8 @@
+     <refname>sd_pidfd_get_slice</refname>
+     <refname>sd_pidfd_get_user_slice</refname>
+     <refname>sd_pidfd_get_cgroup</refname>
++    <refname>sd_pidfd_get_unit_cgroup</refname>
++    <refname>sd_pidfd_get_user_unit_cgroup</refname>
+     <refname>sd_peer_get_owner_uid</refname>
+     <refname>sd_peer_get_session</refname>
+     <refname>sd_peer_get_user_unit</refname>
+@@ -41,6 +45,8 @@
+     <refname>sd_peer_get_slice</refname>
+     <refname>sd_peer_get_user_slice</refname>
+     <refname>sd_peer_get_cgroup</refname>
++    <refname>sd_peer_get_unit_cgroup</refname>
++    <refname>sd_peer_get_user_unit_cgroup</refname>
+     <refpurpose>Determine the owner uid of the user unit or session,
+     or the session, user unit, system unit, container/VM or slice that
+     a specific PID or socket peer belongs to</refpurpose>
+@@ -99,6 +105,18 @@
+       </funcprototype>
+ 
+       <funcprototype>
++        <funcdef>int <function>sd_pid_get_unit_cgroup</function></funcdef>
++        <paramdef>pid_t <parameter>pid</parameter></paramdef>
++        <paramdef>char **<parameter>cgroup</parameter></paramdef>
++      </funcprototype>
++
++      <funcprototype>
++        <funcdef>int <function>sd_pid_get_user_unit_cgroup</function></funcdef>
++        <paramdef>pid_t <parameter>pid</parameter></paramdef>
++        <paramdef>char **<parameter>cgroup</parameter></paramdef>
++      </funcprototype>
++
++      <funcprototype>
+         <funcdef>int <function>sd_pidfd_get_owner_uid</function></funcdef>
+         <paramdef>int <parameter>pidfd</parameter></paramdef>
+         <paramdef>uid_t *<parameter>uid</parameter></paramdef>
+@@ -147,6 +165,18 @@
+       </funcprototype>
+ 
+       <funcprototype>
++        <funcdef>int <function>sd_pidfd_get_unit_cgroup</function></funcdef>
++        <paramdef>int <parameter>pidfd</parameter></paramdef>
++        <paramdef>char **<parameter>cgroup</parameter></paramdef>
++      </funcprototype>
++
++      <funcprototype>
++        <funcdef>int <function>sd_pidfd_get_user_unit_cgroup</function></funcdef>
++        <paramdef>int <parameter>pidfd</parameter></paramdef>
++        <paramdef>char **<parameter>cgroup</parameter></paramdef>
++      </funcprototype>
++
++      <funcprototype>
+         <funcdef>int <function>sd_peer_get_owner_uid</function></funcdef>
+         <paramdef>int <parameter>fd</parameter></paramdef>
+         <paramdef>uid_t *<parameter>uid</parameter></paramdef>
+@@ -193,6 +223,18 @@
+         <paramdef>int <parameter>fd</parameter></paramdef>
+         <paramdef>char **<parameter>cgroup</parameter></paramdef>
+       </funcprototype>
++
++      <funcprototype>
++        <funcdef>int <function>sd_peer_get_unit_cgroup</function></funcdef>
++        <paramdef>int <parameter>fd</parameter></paramdef>
++        <paramdef>char **<parameter>cgroup</parameter></paramdef>
++      </funcprototype>
++
++      <funcprototype>
++        <funcdef>int <function>sd_peer_get_user_unit_cgroup</function></funcdef>
++        <paramdef>int <parameter>fd</parameter></paramdef>
++        <paramdef>char **<parameter>cgroup</parameter></paramdef>
++      </funcprototype>
+     </funcsynopsis>
+   </refsynopsisdiv>
+ 
+@@ -274,6 +316,17 @@
+     <filename>/sys/fs/cgroup/<replaceable>HIERARCHY</replaceable>/</filename>
+     (if the legacy multi-hierarchy control group setup is used).</para>
+ 
++    <para>The returned string needs to be freed with the libc
++    <citerefentry project='man-pages'><refentrytitle>free</refentrytitle><manvolnum>3</manvolnum></citerefentry>
++    call after use.</para>
++
++    <para><function>sd_pid_get_unit_cgroup()</function> is like <function>sd_pid_get_cgroup()</function>,
++    but returns the control group path of the systemd system unit that contains the process. If the process
++    is not part of a systemd unit, then this function fails with <constant>-ENODATA</constant>.</para>
++
++    <para><function>sd_pid_get_user_unit_cgroup()</function> is like <function>sd_pid_get_unit_cgroup()</function>,
++    but operates on systemd user units (as managed by the user's systemd instance).</para>
++
+     <para>If the <varname>pid</varname> parameter of any of these
+     functions is passed as 0, the operation is executed for the
+     calling process.</para>
+@@ -284,12 +337,14 @@
+     <function>sd_pidfd_get_unit()</function>,
+     <function>sd_pidfd_get_machine_name()</function>,
+     <function>sd_pidfd_get_slice()</function>,
+-    <function>sd_pidfd_get_user_slice()</function> and
+-    <function>sd_pidfd_get_cgroup()</function> calls operate similarly to their PID counterparts, but accept a
+-    <constant>PIDFD</constant> instead of a <constant>PID</constant>, which means they are not subject to recycle
+-    race conditions as the process is pinned by the file descriptor during the whole duration of the invocation.
+-    Note that these require a kernel that supports <constant>PIDFD</constant>. A suitable file descriptor may be
+-    acquired via
++    <function>sd_pidfd_get_user_slice()</function>,
++    <function>sd_pidfd_get_cgroup()</function>,
++    <function>sd_pidfd_get_unit_cgroup()</function>, and
++    <function>sd_pidfd_get_user_unit_cgroup()</function>, calls operate similarly to their PID counterparts,
++    but accept a <constant>PIDFD</constant> instead of a <constant>PID</constant>, which means they are not
++    subject to recycle race conditions as the process is pinned by the file descriptor during the whole
++    duration of the invocation. Note that these require a kernel that supports <constant>PIDFD</constant>.
++    A suitable file descriptor may be acquired via
+     <citerefentry project='man-pages'><refentrytitle>pidfd_open</refentrytitle><manvolnum>2</manvolnum></citerefentry>.</para>
+ 
+     <para>The <function>sd_peer_get_owner_uid()</function>,
+@@ -298,11 +353,13 @@
+     <function>sd_peer_get_unit()</function>,
+     <function>sd_peer_get_machine_name()</function>,
+     <function>sd_peer_get_slice()</function>,
+-    <function>sd_peer_get_user_slice()</function> and
+-    <function>sd_peer_get_cgroup()</function> calls operate similarly to their PID counterparts, but accept a
+-    connected <constant>AF_UNIX</constant> socket and retrieve information about the connected peer process.
+-    Note that these fields are retrieved via <filename>/proc/</filename>, and hence are not suitable for
+-    authorization purposes, as they are subject to races.</para>
++    <function>sd_peer_get_user_slice()</function>,
++    <function>sd_peer_get_cgroup()</function>,
++    <function>sd_peer_get_unit_cgroup()</function>, and
++    <function>sd_peer_get_user_unit_cgroup()</function> calls operate similarly to their PID counterparts,
++    but accept a connected <constant>AF_UNIX</constant> socket and retrieve information about the connected
++    peer process. Note that these fields are retrieved via <filename>/proc/</filename>, and hence are not
++    suitable for authorization purposes, as they are subject to races.</para>
+   </refsect1>
+ 
+   <refsect1>
+@@ -392,6 +449,12 @@
+     <function>sd_pidfd_get_slice()</function>,
+     <function>sd_pidfd_get_user_slice()</function>, and
+     <function>sd_pidfd_get_cgroup()</function> were added in version 253.</para>
++    <para><function>sd_pid_get_unit_cgroup()</function>,
++    <function>sd_pid_get_user_unit_cgroup()</function>,
++    <function>sd_pidfd_get_unit_cgroup()</function>,
++    <function>sd_pidfd_get_user_unit_cgroup()</function>,
++    <function>sd_peer_get_unit_cgroup()</function>, and
++    <function>sd_peer_get_user_unit_cgroup()</function> were added in version 263.</para>
+   </refsect1>
+ 
+   <refsect1>
+Index: b/src/basic/cgroup-util.c
+===================================================================
+--- a/src/basic/cgroup-util.c
++++ b/src/basic/cgroup-util.c
+@@ -1140,28 +1140,38 @@
+         return 0;
+ }
+ 
+-int cg_path_decode_unit(const char *cgroup, char **ret_unit) {
+-        char *c, *s;
+-        size_t n;
+-
++static const char* skip_unit(const char *cgroup) {
+         assert(cgroup);
+-        assert(ret_unit);
+ 
+-        n = strcspn(cgroup, "/");
++        size_t n = strcspn(cgroup, "/");
+         if (n < 3)
+-                return -ENXIO;
++                return NULL;
+ 
+-        c = strndupa_safe(cgroup, n);
++        char *c = strndupa_safe(cgroup, n);
+         c = cg_unescape(c);
+ 
+         if (!unit_name_is_valid(c, UNIT_NAME_PLAIN|UNIT_NAME_INSTANCE))
++                return NULL;
++
++        return cgroup + n;
++}
++
++int cg_path_decode_unit(const char *cgroup, char **ret_unit) {
++        assert(cgroup);
++
++        const char *end = skip_unit(cgroup);
++        if (!end)
+                 return -ENXIO;
+ 
+-        s = strdup(c);
+-        if (!s)
+-                return -ENOMEM;
++        if (ret_unit) {
++                const char *start = cg_unescape(cgroup);
++                _cleanup_free_ char *unit = strndup(start, end - start);
++                if (!unit)
++                        return -ENOMEM;
++
++                *ret_unit = TAKE_PTR(unit);
++        }
+ 
+-        *ret_unit = s;
+         return 0;
+ }
+ 
+@@ -1227,25 +1237,24 @@
+         return 0;
+ }
+ 
+-int cg_path_get_unit_path(const char *path, char **ret) {
+-        _cleanup_free_ char *path_copy = NULL;
+-        char *unit_name;
++static const char* skip_unit_path(const char *cgroup) {
++        const char *end = skip_slices(cgroup);
++        return skip_unit(end);
++}
+ 
++int cg_path_get_unit_path(const char *path, char **ret_path) {
+         assert(path);
+-        assert(ret);
++        assert(ret_path);
+ 
+-        path_copy = strdup(path);
+-        if (!path_copy)
+-                return -ENOMEM;
+-
+-        unit_name = (char *)skip_slices(path_copy);
+-        unit_name[strcspn(unit_name, "/")] = 0;
+-
+-        if (!unit_name_is_valid(cg_unescape(unit_name), UNIT_NAME_PLAIN|UNIT_NAME_INSTANCE))
++        const char *end = skip_unit_path(path);
++        if (!end)
+                 return -ENXIO;
+ 
+-        *ret = TAKE_PTR(path_copy);
++        _cleanup_free_ char *unit_path = strndup(path, end - path);
++        if (!unit_path)
++                return -ENOMEM;
+ 
++        *ret_path = TAKE_PTR(unit_path);
+         return 0;
+ }
+ 
+@@ -1262,6 +1271,29 @@
+         return cg_path_get_unit(cgroup, ret_unit);
+ }
+ 
++int cg_pid_get_unit_path(pid_t pid, char **ret_path) {
++        _cleanup_free_ char *cgroup = NULL;
++        int r;
++
++        assert(pid >= 0);
++        assert(ret_path);
++
++        r = cg_pid_get_path_shifted(pid, /* root= */ NULL, &cgroup);
++        if (r < 0)
++                return r;
++
++        const char *end = skip_unit_path(cgroup);
++        if (!end)
++                return -ENXIO;
++
++        _cleanup_free_ char *unit_path = strndup(cgroup, end - cgroup);
++        if (!unit_path)
++                return -ENOMEM;
++
++        *ret_path = TAKE_PTR(unit_path);
++        return 0;
++}
++
+ int cg_pidref_get_unit(const PidRef *pidref, char **ret) {
+         _cleanup_free_ char *unit = NULL;
+         int r;
+@@ -1283,6 +1315,27 @@
+         return 0;
+ }
+ 
++int cg_pidref_get_unit_path(const PidRef *pidref, char **ret_path) {
++        _cleanup_free_ char *unit_path = NULL;
++        int r;
++
++        assert(ret_path);
++
++        if (!pidref_is_set(pidref))
++                return -ESRCH;
++
++        r = cg_pid_get_unit_path(pidref->pid, &unit_path);
++        if (r < 0)
++                return r;
++
++        r = pidref_verify(pidref);
++        if (r < 0)
++                return r;
++
++        *ret_path = TAKE_PTR(unit_path);
++        return 0;
++}
++
+ /**
+  * Skip session-*.scope, but require it to be there.
+  */
+@@ -1390,6 +1443,30 @@
+         return cg_path_get_unit(t, ret);
+ }
+ 
++static const char* skip_user_unit_path(const char *cgroup) {
++        const char *end = skip_user_prefix(cgroup);
++        if (!end)
++                return NULL;
++
++        return skip_unit_path(end);
++}
++
++int cg_path_get_user_unit_path(const char *path, char **ret_path) {
++        assert(path);
++        assert(ret_path);
++
++        const char *end = skip_user_unit_path(path);
++        if (!end)
++                return -ENXIO;
++
++        _cleanup_free_ char *unit_path = strndup(path, end - path);
++        if (!unit_path)
++                return -ENOMEM;
++
++        *ret_path = TAKE_PTR(unit_path);
++        return 0;
++}
++
+ int cg_pid_get_user_unit(pid_t pid, char **ret_unit) {
+         _cleanup_free_ char *cgroup = NULL;
+         int r;
+@@ -1403,6 +1480,50 @@
+         return cg_path_get_user_unit(cgroup, ret_unit);
+ }
+ 
++int cg_pid_get_user_unit_path(pid_t pid, char **ret_path) {
++        _cleanup_free_ char *cgroup = NULL;
++        int r;
++
++        assert(pid >= 0);
++        assert(ret_path);
++
++        r = cg_pid_get_path_shifted(pid, /* root= */ NULL, &cgroup);
++        if (r < 0)
++                return r;
++
++        const char *end = skip_user_unit_path(cgroup);
++        if (!end)
++                return -ENXIO;
++
++        _cleanup_free_ char *unit_path = strndup(cgroup, end - cgroup);
++        if (!unit_path)
++                return -ENOMEM;
++
++        *ret_path = TAKE_PTR(unit_path);
++        return 0;
++}
++
++int cg_pidref_get_user_unit_path(const PidRef *pidref, char **ret_path) {
++        _cleanup_free_ char *unit_path = NULL;
++        int r;
++
++        assert(ret_path);
++
++        if (!pidref_is_set(pidref))
++                return -ESRCH;
++
++        r = cg_pid_get_user_unit_path(pidref->pid, &unit_path);
++        if (r < 0)
++                return r;
++
++        r = pidref_verify(pidref);
++        if (r < 0)
++                return r;
++
++        *ret_path = TAKE_PTR(unit_path);
++        return 0;
++}
++
+ int cg_path_get_machine_name(const char *path, char **ret_machine) {
+         _cleanup_free_ char *u = NULL;
+         const char *sl;
+Index: b/src/basic/cgroup-util.h
+===================================================================
+--- a/src/basic/cgroup-util.h
++++ b/src/basic/cgroup-util.h
+@@ -267,8 +267,9 @@
+ int cg_path_get_session(const char *path, char **ret_session);
+ int cg_path_get_owner_uid(const char *path, uid_t *ret_uid);
+ int cg_path_get_unit(const char *path, char **ret_unit);
+-int cg_path_get_unit_path(const char *path, char **ret_unit);
++int cg_path_get_unit_path(const char *path, char **ret_path);
+ int cg_path_get_user_unit(const char *path, char **ret_unit);
++int cg_path_get_user_unit_path(const char *path, char **ret_path);
+ int cg_path_get_machine_name(const char *path, char **ret_machine);
+ int cg_path_get_slice(const char *path, char **ret_slice);
+ int cg_path_get_user_slice(const char *path, char **ret_slice);
+@@ -279,8 +280,12 @@
+ int cg_pid_get_session(pid_t pid, char **ret_session);
+ int cg_pid_get_owner_uid(pid_t pid, uid_t *ret_uid);
+ int cg_pid_get_unit(pid_t pid, char **ret_unit);
++int cg_pid_get_unit_path(pid_t pid, char **ret_path);
+ int cg_pidref_get_unit(const PidRef *pidref, char **ret);
++int cg_pidref_get_unit_path(const PidRef *pidref, char **ret_path);
+ int cg_pid_get_user_unit(pid_t pid, char **ret_unit);
++int cg_pid_get_user_unit_path(pid_t pid, char **ret_path);
++int cg_pidref_get_user_unit_path(const PidRef *pidref, char **ret_path);
+ int cg_pid_get_machine_name(pid_t pid, char **ret_machine);
+ int cg_pid_get_slice(pid_t pid, char **ret_slice);
+ int cg_pid_get_user_slice(pid_t pid, char **ret_slice);
+Index: b/src/libsystemd/libsystemd.sym
+===================================================================
+--- a/src/libsystemd/libsystemd.sym
++++ b/src/libsystemd/libsystemd.sym
+@@ -833,4 +833,10 @@
+ global:
+         sd_id128_get_app_specific;
+         sd_device_enumerator_add_match_property_required;
++        sd_pid_get_unit_cgroup;
++        sd_pid_get_user_unit_cgroup;
++        sd_pidfd_get_unit_cgroup;
++        sd_pidfd_get_user_unit_cgroup;
++        sd_peer_get_unit_cgroup;
++        sd_peer_get_user_unit_cgroup;
+ } LIBSYSTEMD_254;
+Index: b/src/libsystemd/sd-login/sd-login.c
+===================================================================
+--- a/src/libsystemd/sd-login/sd-login.c
++++ b/src/libsystemd/sd-login/sd-login.c
+@@ -134,6 +134,38 @@
+         return 0;
+ }
+ 
++_public_ int sd_pid_get_unit_cgroup(pid_t pid, char **ret_cgroup) {
++        int r;
++
++        assert_return(pid >= 0, -EINVAL);
++
++        _cleanup_free_ char *c = NULL;
++        r = cg_pid_get_unit_path(pid, &c);
++        if (r < 0)
++                return IN_SET(r, -ENXIO, -ENOMEDIUM) ? -ENODATA : r;
++
++        if (ret_cgroup)
++                *ret_cgroup = TAKE_PTR(c);
++
++        return 0;
++}
++
++_public_ int sd_pid_get_user_unit_cgroup(pid_t pid, char **ret_cgroup) {
++        int r;
++
++        assert_return(pid >= 0, -EINVAL);
++
++        _cleanup_free_ char *c = NULL;
++        r = cg_pid_get_user_unit_path(pid, &c);
++        if (r < 0)
++                return IN_SET(r, -ENXIO, -ENOMEDIUM) ? -ENODATA : r;
++
++        if (ret_cgroup)
++                *ret_cgroup = TAKE_PTR(c);
++
++        return 0;
++}
++
+ _public_ int sd_pidfd_get_session(int pidfd, char **ret_session) {
+         _cleanup_free_ char *session = NULL;
+         pid_t pid;
+@@ -334,6 +366,54 @@
+         return 0;
+ }
+ 
++_public_ int sd_pidfd_get_unit_cgroup(int pidfd, char **ret_cgroup) {
++        _cleanup_free_ char *cgroup = NULL;
++        pid_t pid;
++        int r;
++
++        assert_return(pidfd >= 0, -EBADF);
++
++        r = pidfd_get_pid(pidfd, &pid);
++        if (r < 0)
++                return r;
++
++        r = sd_pid_get_unit_cgroup(pid, &cgroup);
++        if (r < 0)
++                return r;
++
++        r = pidfd_verify_pid(pidfd, pid);
++        if (r < 0)
++                return r;
++
++        if (ret_cgroup)
++                *ret_cgroup = TAKE_PTR(cgroup);
++        return 0;
++}
++
++_public_ int sd_pidfd_get_user_unit_cgroup(int pidfd, char **ret_cgroup) {
++        _cleanup_free_ char *cgroup = NULL;
++        pid_t pid;
++        int r;
++
++        assert_return(pidfd >= 0, -EBADF);
++
++        r = pidfd_get_pid(pidfd, &pid);
++        if (r < 0)
++                return r;
++
++        r = sd_pid_get_user_unit_cgroup(pid, &cgroup);
++        if (r < 0)
++                return r;
++
++        r = pidfd_verify_pid(pidfd, pid);
++        if (r < 0)
++                return r;
++
++        if (ret_cgroup)
++                *ret_cgroup = TAKE_PTR(cgroup);
++        return 0;
++}
++
+ _public_ int sd_peer_get_session(int fd, char **session) {
+         struct ucred ucred = UCRED_INVALID;
+         int r;
+@@ -446,6 +526,46 @@
+         return sd_pid_get_cgroup(ucred.pid, cgroup);
+ }
+ 
++_public_ int sd_peer_get_unit_cgroup(int fd, char **ret_cgroup) {
++        struct ucred ucred;
++        int r;
++
++        assert_return(fd >= 0, -EBADF);
++
++        r = getpeercred(fd, &ucred);
++        if (r < 0)
++                return r;
++
++        _cleanup_free_ char *c = NULL;
++        r = cg_pid_get_unit_path(ucred.pid, &c);
++        if (r < 0)
++                return IN_SET(r, -ENXIO, -ENOMEDIUM) ? -ENODATA : r;
++
++        if (ret_cgroup)
++                *ret_cgroup = TAKE_PTR(c);
++        return 0;
++}
++
++_public_ int sd_peer_get_user_unit_cgroup(int fd, char **ret_cgroup) {
++        struct ucred ucred;
++        int r;
++
++        assert_return(fd >= 0, -EBADF);
++
++        r = getpeercred(fd, &ucred);
++        if (r < 0)
++                return r;
++
++        _cleanup_free_ char *c = NULL;
++        r = cg_pid_get_user_unit_path(ucred.pid, &c);
++        if (r < 0)
++                return IN_SET(r, -ENXIO, -ENOMEDIUM) ? -ENODATA : r;
++
++        if (ret_cgroup)
++                *ret_cgroup = TAKE_PTR(c);
++        return 0;
++}
++
+ static int file_of_uid(uid_t uid, char **p) {
+ 
+         assert_return(uid_is_valid(uid), -EINVAL);
+Index: b/src/libsystemd/sd-login/test-login.c
+===================================================================
+--- a/src/libsystemd/sd-login/test-login.c
++++ b/src/libsystemd/sd-login/test-login.c
+@@ -45,7 +45,8 @@
+                 *display = NULL, *remote_user = NULL, *remote_host = NULL,
+                 *type = NULL, *class = NULL, *state = NULL, *state2 = NULL,
+                 *seat = NULL, *session = NULL,
+-                *unit = NULL, *user_unit = NULL, *slice = NULL;
++                *unit = NULL, *user_unit = NULL, *slice = NULL,
++                *unit_cgroup = NULL, *user_unit_cgroup = NULL;
+         _cleanup_close_ int pidfd = -EBADF;
+         int r;
+         uid_t u, u2 = UID_INVALID;
+@@ -55,10 +56,18 @@
+         log_info("sd_pid_get_unit(0, …) → %s / \"%s\"", e(r), strnull(unit));
+         assert_se(IN_SET(r, 0, -ENODATA));
+ 
++        r = sd_pid_get_unit_cgroup(/* pid= */ 0, &unit_cgroup);
++        log_info("sd_pid_get_unit_cgroup(0, …) → %s / \"%s\"", e(r), strnull(unit_cgroup));
++        assert_se(IN_SET(r, 0, -ENODATA));
++
+         r = sd_pid_get_user_unit(0, &user_unit);
+         log_info("sd_pid_get_user_unit(0, …) → %s / \"%s\"", e(r), strnull(user_unit));
+         assert_se(IN_SET(r, 0, -ENODATA));
+ 
++        r = sd_pid_get_user_unit_cgroup(/* pid= */ 0, &user_unit_cgroup);
++        log_info("sd_pid_get_user_unit_cgroup(0, …) → %s / \"%s\"", e(r), strnull(user_unit_cgroup));
++        assert_se(IN_SET(r, 0, -ENODATA));
++
+         r = sd_pid_get_slice(0, &slice);
+         log_info("sd_pid_get_slice(0, …) → %s / \"%s\"", e(r), strnull(slice));
+         assert_se(IN_SET(r, 0, -ENODATA));
+@@ -77,16 +86,25 @@
+         pidfd = pidfd_open(getpid_cached(), 0);
+         if (pidfd >= 0) {
+                 _cleanup_free_ char *cgroup2 = NULL, *session2 = NULL,
+-                        *unit2 = NULL, *user_unit2 = NULL, *slice2 = NULL;
++                        *unit2 = NULL, *user_unit2 = NULL, *slice2 = NULL,
++                        *unit_cgroup2 = NULL, *user_unit_cgroup2 = NULL;
+ 
+                 r = sd_pidfd_get_unit(pidfd, &unit2);
+                 log_info("sd_pidfd_get_unit(pidfd, …) → %s / \"%s\"", e(r), strnull(unit2));
+                 assert_se(IN_SET(r, 0, -ENODATA));
+ 
++                r = sd_pidfd_get_unit_cgroup(pidfd, &unit_cgroup2);
++                log_info("sd_pidfd_get_unit_cgroup(pidfd, …) → %s / \"%s\"", e(r), strnull(unit_cgroup2));
++                assert_se(IN_SET(r, 0, -ENODATA));
++
+                 r = sd_pidfd_get_user_unit(pidfd, &user_unit2);
+                 log_info("sd_pidfd_get_user_unit(pidfd, …) → %s / \"%s\"", e(r), strnull(user_unit2));
+                 assert_se(IN_SET(r, 0, -ENODATA));
+ 
++                r = sd_pidfd_get_user_unit_cgroup(pidfd, &user_unit_cgroup2);
++                log_info("sd_pidfd_get_user_unit_cgroup(pidfd, …) → %s / \"%s\"", e(r), strnull(user_unit_cgroup2));
++                assert_se(IN_SET(r, 0, -ENODATA));
++
+                 r = sd_pidfd_get_slice(pidfd, &slice2);
+                 log_info("sd_pidfd_get_slice(pidfd, …) → %s / \"%s\"", e(r), strnull(slice2));
+                 assert_se(IN_SET(r, 0, -ENODATA));
+Index: b/src/systemd/sd-login.h
+===================================================================
+--- a/src/systemd/sd-login.h
++++ b/src/systemd/sd-login.h
+@@ -80,6 +80,16 @@
+  * hierarchy. */
+ int sd_pid_get_cgroup(pid_t pid, char **cgroup);
+ 
++/* Get systemd non-slice unit (i.e. service) control group from PID,
++ * for system services. This will return an error for non-service
++ * processes. */
++int sd_pid_get_unit_cgroup(pid_t pid, char **ret_cgroup);
++
++/* Get systemd non-slice unit (i.e. service) control group from PID,
++ * for user services. This will return an error for non-service
++ * processes. */
++int sd_pid_get_user_unit_cgroup(pid_t pid, char **ret_cgroup);
++
+ /* Equivalent to the corresponding sd_pid_get* functions, but take a
+  * PIDFD instead of a PID, to ensure there can be no possible PID
+  * recycle issues before/after the calls. */
+@@ -91,6 +101,8 @@
+ int sd_pidfd_get_user_slice(int pidfd, char **slice);
+ int sd_pidfd_get_machine_name(int pidfd, char **machine);
+ int sd_pidfd_get_cgroup(int pidfd, char **cgroup);
++int sd_pidfd_get_unit_cgroup(int pidfd, char **ret_cgroup);
++int sd_pidfd_get_user_unit_cgroup(int pidfd, char **ret_cgroup);
+ 
+ /* Similar to sd_pid_get_session(), but retrieves data about the peer
+  * of a connected AF_UNIX socket */
+@@ -124,6 +136,14 @@
+  * of a connected AF_UNIX socket. */
+ int sd_peer_get_cgroup(int fd, char **cgroup);
+ 
++/* Similar to sd_pid_get_unit_cgroup(), but retrieves data about the peer
++ * of a connected AF_UNIX socket. */
++int sd_peer_get_unit_cgroup(int fd, char **ret_cgroup);
++
++/* Similar to sd_pid_get_user_unit_cgroup(), but retrieves data about the peer
++ * of a connected AF_UNIX socket. */
++int sd_peer_get_user_unit_cgroup(int fd, char **ret_cgroup);
++
+ /* Get state from UID. Possible states: offline, lingering, online, active, closing */
+ int sd_uid_get_state(uid_t uid, char **state);
+ 
+Index: b/src/test/test-cgroup-util.c
+===================================================================
+--- a/src/test/test-cgroup-util.c
++++ b/src/test/test-cgroup-util.c
+@@ -115,6 +115,32 @@
+         check_p_g_u_u("/user.slice/user-1000.slice/user@.service/server.service", -ENXIO, NULL);
+ }
+ 
++static void check_p_g_u_u_p(const char *path, int code, const char *result) {
++        _cleanup_free_ char *unit_path = NULL;
++        int r;
++
++        r = cg_path_get_user_unit_path(path, &unit_path);
++        printf("%s: %s → %s %d expected %s %d\n", __func__, path, unit_path, r, strnull(result), code);
++        assert_se(r == code);
++        assert_se(streq_ptr(unit_path, result));
++}
++
++TEST(path_get_user_unit_path) {
++        check_p_g_u_u_p("/user.slice/user-1000.slice/user@1000.service/app.slice/foobar.service", 0, "/user.slice/user-1000.slice/user@1000.service/app.slice/foobar.service");
++        check_p_g_u_u_p("/user.slice/user-1000.slice/user@1000.service/app.slice/foobar.service/", 0, "/user.slice/user-1000.slice/user@1000.service/app.slice/foobar.service");
++        check_p_g_u_u_p("/user.slice/user-1000.slice/user@1000.service/app.slice/foobar.service/asdf", 0, "/user.slice/user-1000.slice/user@1000.service/app.slice/foobar.service");
++        check_p_g_u_u_p("/user.slice/user-1000.slice/user@1000.service/app.slice/foobar@baz.service", 0, "/user.slice/user-1000.slice/user@1000.service/app.slice/foobar@baz.service");
++        check_p_g_u_u_p("/user.slice/user-1000.slice/user@1000.service/app.slice/foobar@baz.service/asdf", 0, "/user.slice/user-1000.slice/user@1000.service/app.slice/foobar@baz.service");
++        check_p_g_u_u_p("/user.slice/user-1000.slice/user@1000.service/app.slice/_cpu.service", 0, "/user.slice/user-1000.slice/user@1000.service/app.slice/_cpu.service");
++        check_p_g_u_u_p("/user.slice/user-1000.slice/user@1000.service/app.slice/_cpu.service/asdf", 0, "/user.slice/user-1000.slice/user@1000.service/app.slice/_cpu.service");
++        check_p_g_u_u_p("/user.slice/user-1000.slice/user@1000.service/app.slice/example.slice/foobar.service", 0, "/user.slice/user-1000.slice/user@1000.service/app.slice/example.slice/foobar.service");
++        check_p_g_u_u_p("/user.slice/user-1000.slice/session-2.scope/foobar.service", 0, "/user.slice/user-1000.slice/session-2.scope/foobar.service");
++        check_p_g_u_u_p("sadfdsafsda", -ENXIO, NULL);
++        check_p_g_u_u_p("/user.slice/user-1000.slice/user@1000.service/app.slice/foo###bar.service", -ENXIO, NULL);
++        check_p_g_u_u_p("/user.slice/user-1000.slice/user@1000.service/app.slice/foobar@.service", -ENXIO, NULL);
++        check_p_g_u_u_p("/system.slice/foobar.service", -ENXIO, NULL);
++}
++
+ static void check_p_g_s(const char *path, int code, const char *result) {
+         _cleanup_free_ char *s = NULL;
+ 

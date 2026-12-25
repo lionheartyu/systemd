@@ -1,0 +1,296 @@
+From 1129a4e0aab94e2572e1f5d5c897e7ea63a39fc4 Mon Sep 17 00:00:00 2001
+From: Luca Boccassi <luca.boccassi@gmail.com>
+Date: Wed, 23 Dec 2026 00:10:32 +0000
+Subject: [PATCH] resolved: check for errors from positive wildcard proof
+ (#45555)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+### Summary
+
+Closes #6699.
+
+The underlying DNSSEC validation failure reported in #6699 (where
+`systemd-resolved` logged `validated-wildcard` followed immediately by
+`bogus` / `invalid` when forwarding to a local `pdns_recursor`) was most
+likely caused by an upstream bug in PowerDNS Recursor 4.0.x, which
+stripped `AUTHORITY` section `NSEC`/`NSEC3` records on positive wildcard
+answers. PowerDNS fixed that behavior in Recursor 4.1.0 (December 2017,
+PowerDNS/pdns@2b984251 and PowerDNS/pdns@9b061cf5), followed by a fix
+for `NSEC3` wildcard answers in 4.1.1 (January 2018,
+PowerDNS/pdns#6092). In systemd, 13e6f3831d (v242, 2019) fixed the
+wildcard check for negative replies and left the positive proof
+unchanged.
+
+However, the diagnostic gap in `dnssec_validate_records()` reported in
+#6699 ("insufficient explanation for DNSSEC invalid result (bogus
+verdict) for wildcard-validated domain") still exists in `main`, along
+with two error-handling gaps that date back to v229 (e926785a1f and
+97c67192ea, 2016):
+
+1. **Silent transition from `validated-wildcard` to `invalid`:** When
+`dnssec_test_positive_wildcard()` returns `0` (because the `AUTHORITY`
+section lacks a valid covering `NSEC`/`NSEC3` record proving the
+next-closer name does not exist per RFC 4035 §5.3.4 / RFC 5155 §8.8),
+`result` is silently overwritten with `DNSSEC_INVALID` without logging
+why the wildcard proof failed.
+2. **Unchecked negative return (`r < 0`):**
+`dnssec_test_positive_wildcard()` can return negative errno values on
+errors (e.g., `-ENOMEM`, `-EBADMSG`). Previously, `if (r == 0)` was
+checked without `if (r < 0) return r;`, causing negative error returns
+to fall through into the `else` branch, where the RRset was accepted as
+unauthenticated.
+3. **Records without a known signer:** An `NSEC`/`NSEC3` record without
+a known signer made the proof fail with `-ENODATA`, and a single such
+`NSEC3` record could hide a valid `NSEC` proof.
+
+The new tests also exposed a crash in `nsec3_is_good()`, which dates
+back to v261 (8c3f64e61f). It called into libcrypto to check the `NSEC3`
+algorithm without loading it first, so `test-dnssec` crashed when the
+wildcard test ran before any test that loads libcrypto.
+
+### Changes
+
+* Propagate negative error codes (`if (r < 0) return r;`) from
+`dnssec_test_positive_wildcard()`.
+* Log an explicit `log_debug()` message when
+`dnssec_test_positive_wildcard()` returns `0` so operators inspecting
+debug logs can immediately see that the positive wildcard `NSEC`/`NSEC3`
+non-existence proof failed. The result is still bogus.
+* Skip `NSEC`/`NSEC3` records without a known signer in
+`dnssec_nsec_test_enclosed()` and `dns_answer_contains_zone_nsec3()`.
+* Load libcrypto in `nsec3_is_good()` before checking the `NSEC3`
+algorithm. I first avoided the libcrypto call by comparing the algorithm
+number directly, but as Lennart suggested in the review, loading it here
+is the better fix.
+* Add unit tests for the proof functions. The new error check in
+`dnssec_validate_records()` is not covered by a test.
+
+[v255 backport note: 255.2 still links libcrypto directly, there is no
+dlopen_libcrypto(), so the nsec3_is_good() hunk that loads libcrypto before
+checking the NSEC3 algorithm is dropped. src/shared/dns-answer.c maps to
+src/resolve/resolved-dns-answer.c, and src/resolve/test-dnssec.c uses the
+existing assert_se() style instead of the v257+ ASSERT_* macros.]
+
+diff --git a/src/resolve/resolved-dns-answer.c b/src/resolve/resolved-dns-answer.c
+index bf023a77..e6f07d28 100644
+--- a/src/resolve/resolved-dns-answer.c
++++ b/src/resolve/resolved-dns-answer.c
+@@ -325,7 +325,7 @@ int dns_answer_contains_zone_nsec3(DnsAnswer *answer, const char *zone) {
+         DnsResourceRecord *rr;
+         int r;
+ 
+-        /* Checks whether the specified answer contains at least one NSEC3 RR in the specified zone */
++        /* Checks whether the specified answer contains at least one NSEC3 RR in, and signed by, the specified zone */
+ 
+         DNS_ANSWER_FOREACH(rr, answer) {
+                 const char *p;
+@@ -341,6 +341,14 @@ int dns_answer_contains_zone_nsec3(DnsAnswer *answer, const char *zone) {
+                         continue;
+ 
+                 r = dns_name_equal(p, zone);
++                if (r < 0)
++                        return r;
++                if (r == 0)
++                        continue;
++
++                r = dns_resource_record_is_signer(rr, zone);
++                if (r == -ENODATA) /* No signing RR known. */
++                        continue;
+                 if (r != 0)
+                         return r;
+         }
+diff --git a/src/resolve/resolved-dns-dnssec.c b/src/resolve/resolved-dns-dnssec.c
+index 2580c233..54d96d73 100644
+--- a/src/resolve/resolved-dns-dnssec.c
++++ b/src/resolve/resolved-dns-dnssec.c
+@@ -2275,6 +2275,8 @@ static int dnssec_nsec_test_enclosed(DnsAnswer *answer, uint16_t type, const cha
+ 
+                         /* We only care for NSEC RRs from the indicated zone */
+                         r = dns_resource_record_is_signer(rr, zone);
++                        if (r == -ENODATA) /* No signing RR known. */
++                                continue;
+                         if (r < 0)
+                                 return r;
+                         if (r == 0)
+@@ -2292,6 +2294,8 @@ static int dnssec_nsec_test_enclosed(DnsAnswer *answer, uint16_t type, const cha
+ 
+                         /* We only care for NSEC3 RRs from the indicated zone */
+                         r = dns_resource_record_is_signer(rr, zone);
++                        if (r == -ENODATA) /* No signing RR known. */
++                                continue;
+                         if (r < 0)
+                                 return r;
+                         if (r == 0)
+diff --git a/src/resolve/resolved-dns-transaction.c b/src/resolve/resolved-dns-transaction.c
+index fe88e502..26dc7bb5 100644
+--- a/src/resolve/resolved-dns-transaction.c
++++ b/src/resolve/resolved-dns-transaction.c
+@@ -3252,11 +3252,15 @@ static int dnssec_validate_records(
+                                                           source,
+                                                           rrsig->rrsig.signer,
+                                                           &authenticated);
++                        if (r < 0)
++                                return r;
+ 
+                         /* Unless the NSEC proof showed that the key really doesn't exist something is off. */
+-                        if (r == 0)
++                        if (r == 0) {
++                                log_debug("Positive wildcard proof failed for %s: required NSEC/NSEC3 nonexistence proof could not be established.",
++                                          strna(dns_resource_record_to_string(rr)));
+                                 result = DNSSEC_INVALID;
+-                        else {
++                        } else {
+                                 r = dns_answer_move_by_key(
+                                                 validated,
+                                                 &t->answer,
+diff --git a/src/resolve/test-dnssec.c b/src/resolve/test-dnssec.c
+index d325b533..184faf74 100644
+--- a/src/resolve/test-dnssec.c
++++ b/src/resolve/test-dnssec.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+ 
+ #include <arpa/inet.h>
++#include <errno.h>
+ #include <netinet/in.h>
+ #include <sys/socket.h>
+ 
+@@ -784,4 +785,136 @@ TEST(dnssec_nsec3_hash) {
+         assert_se(strcasecmp(b, "PJ8S08RR45VIQDAQGE7EN3VHKNROTBMM") == 0);
+ }
+ 
++TEST(dnssec_test_positive_wildcard) {
++        static const uint8_t salt[] = { 0xB0, 0x1D, 0xFA, 0xCE };
++        static const uint8_t next_hashed_max[20] = {
++                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++        };
++        _cleanup_(dns_resource_record_unrefp) DnsResourceRecord *nsec_unsigned = NULL, *nsec_signed = NULL,
++                *nsec3_unsigned = NULL, *nsec3_signed = NULL;
++        _cleanup_(dns_answer_unrefp) DnsAnswer *answer = NULL;
++        bool authenticated = false;
++
++        /* Empty answer -> missing proof returns 0 */
++        answer = dns_answer_new(4);
++        assert_se(answer);
++        assert_se(dnssec_test_positive_wildcard(answer, "sub.example.com", "example.com", "example.com", &authenticated) == 0);
++
++        /* Prepare an unsigned covering NSEC RR (n_skip_labels_signer == UINT8_MAX -> -ENODATA) */
++        nsec_unsigned = dns_resource_record_new_full(DNS_CLASS_IN, DNS_TYPE_NSEC, "a.example.com");
++        assert_se(nsec_unsigned);
++        nsec_unsigned->nsec.next_domain_name = strdup("z.example.com");
++        assert_se(nsec_unsigned->nsec.next_domain_name);
++        nsec_unsigned->nsec.types = bitmap_new();
++        assert_se(nsec_unsigned->nsec.types);
++        assert_se(bitmap_set(nsec_unsigned->nsec.types, DNS_TYPE_A) >= 0);
++        assert_se(bitmap_set(nsec_unsigned->nsec.types, DNS_TYPE_RRSIG) >= 0);
++        assert_se(bitmap_set(nsec_unsigned->nsec.types, DNS_TYPE_NSEC) >= 0);
++
++        /* Unsigned NSEC candidate is skipped (-ENODATA) and returns 0 when no valid proof follows */
++        assert_se(dns_answer_add(answer, nsec_unsigned, 0, 0, NULL) >= 0);
++        assert_se(dnssec_test_positive_wildcard(answer, "sub.example.com", "example.com", "example.com", &authenticated) == 0);
++
++        /* Unsigned NSEC followed by signed covering NSEC succeeds (returns 1) */
++        nsec_signed = dns_resource_record_new_full(DNS_CLASS_IN, DNS_TYPE_NSEC, "b.example.com");
++        assert_se(nsec_signed);
++        nsec_signed->nsec.next_domain_name = strdup("z.example.com");
++        assert_se(nsec_signed->nsec.next_domain_name);
++        nsec_signed->nsec.types = bitmap_new();
++        assert_se(nsec_signed->nsec.types);
++        assert_se(bitmap_set(nsec_signed->nsec.types, DNS_TYPE_A) >= 0);
++        assert_se(bitmap_set(nsec_signed->nsec.types, DNS_TYPE_RRSIG) >= 0);
++        assert_se(bitmap_set(nsec_signed->nsec.types, DNS_TYPE_NSEC) >= 0);
++        nsec_signed->n_skip_labels_signer = 1; /* skip "b" -> signer "example.com" */
++        nsec_signed->n_skip_labels_source = 0; /* not expanded from a wildcard */
++
++        assert_se(dns_answer_add(answer, nsec_signed, 0, DNS_ANSWER_AUTHENTICATED, NULL) >= 0);
++        assert_se(dnssec_test_positive_wildcard(answer, "sub.example.com", "example.com", "example.com", &authenticated) > 0);
++        assert_se(authenticated);
++
++        /* Genuine negative errors (such as -EBADMSG or -EINVAL) still propagate */
++        assert_se(dnssec_test_positive_wildcard(answer, "a.b.example.com", "other.com", "example.com", &authenticated) == -EBADMSG);
++        nsec_signed->n_skip_labels_signer = 10; /* invalid label skip count -> -EINVAL */
++        assert_se(dnssec_test_positive_wildcard(answer, "sub.example.com", "example.com", "example.com", &authenticated) == -EINVAL);
++
++        /* Unsigned NSEC3 candidate is skipped (-ENODATA) and returns 0 when no valid proof follows */
++        answer = dns_answer_unref(answer);
++        answer = dns_answer_new(4);
++        assert_se(answer);
++
++        nsec3_unsigned = dns_resource_record_new_full(
++                        DNS_CLASS_IN, DNS_TYPE_NSEC3, "00000000000000000000000000000000.example.com");
++        assert_se(nsec3_unsigned);
++        nsec3_unsigned->nsec3.algorithm = DNSSEC_DIGEST_SHA1;
++        nsec3_unsigned->nsec3.flags = 0;
++        nsec3_unsigned->nsec3.iterations = 1;
++        nsec3_unsigned->nsec3.salt = memdup(salt, sizeof(salt));
++        assert_se(nsec3_unsigned->nsec3.salt);
++        nsec3_unsigned->nsec3.salt_size = sizeof(salt);
++        nsec3_unsigned->nsec3.next_hashed_name = memdup(next_hashed_max, sizeof(next_hashed_max));
++        assert_se(nsec3_unsigned->nsec3.next_hashed_name);
++        nsec3_unsigned->nsec3.next_hashed_name_size = sizeof(next_hashed_max);
++        nsec3_unsigned->nsec3.types = bitmap_new();
++        assert_se(nsec3_unsigned->nsec3.types);
++        assert_se(bitmap_set(nsec3_unsigned->nsec3.types, DNS_TYPE_A) >= 0);
++        assert_se(bitmap_set(nsec3_unsigned->nsec3.types, DNS_TYPE_RRSIG) >= 0);
++
++        assert_se(dns_answer_add(answer, nsec3_unsigned, 0, 0, NULL) >= 0);
++        assert_se(dnssec_test_positive_wildcard(answer, "sub.example.com", "example.com", "example.com", &authenticated) == 0);
++
++        /* Unsigned NSEC3 followed by signed covering NSEC3 succeeds (returns 1) */
++        nsec3_signed = dns_resource_record_new_full(
++                        DNS_CLASS_IN, DNS_TYPE_NSEC3, "00000000000000000000000000000001.example.com");
++        assert_se(nsec3_signed);
++        nsec3_signed->nsec3.algorithm = DNSSEC_DIGEST_SHA1;
++        nsec3_signed->nsec3.flags = 0;
++        nsec3_signed->nsec3.iterations = 1;
++        nsec3_signed->nsec3.salt = memdup(salt, sizeof(salt));
++        assert_se(nsec3_signed->nsec3.salt);
++        nsec3_signed->nsec3.salt_size = sizeof(salt);
++        nsec3_signed->nsec3.next_hashed_name = memdup(next_hashed_max, sizeof(next_hashed_max));
++        assert_se(nsec3_signed->nsec3.next_hashed_name);
++        nsec3_signed->nsec3.next_hashed_name_size = sizeof(next_hashed_max);
++        nsec3_signed->nsec3.types = bitmap_new();
++        assert_se(nsec3_signed->nsec3.types);
++        assert_se(bitmap_set(nsec3_signed->nsec3.types, DNS_TYPE_A) >= 0);
++        assert_se(bitmap_set(nsec3_signed->nsec3.types, DNS_TYPE_RRSIG) >= 0);
++        nsec3_signed->n_skip_labels_signer = 1; /* skip hashed label -> signer "example.com" */
++        nsec3_signed->n_skip_labels_source = 0; /* not expanded from a wildcard */
++
++        authenticated = false;
++        assert_se(dns_answer_add(answer, nsec3_signed, 0, DNS_ANSWER_AUTHENTICATED, NULL) >= 0);
++        assert_se(dnssec_test_positive_wildcard(answer, "sub.example.com", "example.com", "example.com", &authenticated) > 0);
++        assert_se(authenticated);
++
++        /* Errors propagate for NSEC3, too */
++        nsec3_signed->n_skip_labels_signer = 10; /* invalid label skip count -> -EINVAL */
++        assert_se(dnssec_test_positive_wildcard(answer, "sub.example.com", "example.com", "example.com", &authenticated) == -EINVAL);
++
++        /* Same, if the error is only hit while looking for the proof, after an NSEC3 signed by the zone was found */
++        answer = dns_answer_unref(answer);
++        answer = dns_answer_new(2);
++        assert_se(answer);
++        nsec3_signed->n_skip_labels_signer = 1;
++        nsec3_signed->nsec3.iterations = UINT16_MAX; /* too many iterations -> not used for the proof */
++        nsec3_unsigned->n_skip_labels_signer = 10; /* invalid label skip count -> -EINVAL */
++        assert_se(dns_answer_add(answer, nsec3_signed, 0, DNS_ANSWER_AUTHENTICATED, NULL) >= 0);
++        assert_se(dns_answer_add(answer, nsec3_unsigned, 0, 0, NULL) >= 0);
++        assert_se(dnssec_test_positive_wildcard(answer, "sub.example.com", "example.com", "example.com", &authenticated) == -EINVAL);
++        nsec3_unsigned->n_skip_labels_signer = UINT8_MAX;
++
++        /* An unsigned NSEC3 does not get in the way of a valid NSEC proof */
++        answer = dns_answer_unref(answer);
++        answer = dns_answer_new(2);
++        assert_se(answer);
++        nsec_signed->n_skip_labels_signer = 1;
++
++        authenticated = false;
++        assert_se(dns_answer_add(answer, nsec3_unsigned, 0, 0, NULL) >= 0);
++        assert_se(dns_answer_add(answer, nsec_signed, 0, DNS_ANSWER_AUTHENTICATED, NULL) >= 0);
++        assert_se(dnssec_test_positive_wildcard(answer, "sub.example.com", "example.com", "example.com", &authenticated) > 0);
++        assert_se(authenticated);
++}
++
+ DEFINE_TEST_MAIN(LOG_INFO);
