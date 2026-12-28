@@ -1,0 +1,315 @@
+From d95ba3dbbecffef7c093ab91c7f85f6e871b1507 Mon Sep 17 00:00:00 2001
+From: Zafer Balkan <zafer@zaferbalkan.com>
+Date: Tue, 22 Dec 2026 17:02:57 +0000
+Subject: [PATCH] resolved: check for errors from positive wildcard proof
+
+dnssec_validate_records() did not check whether
+dnssec_test_positive_wildcard() returned an error. A failed check was
+handled like a successful proof, and the RRset was accepted as
+unauthenticated. Return the error instead.
+
+NSEC and NSEC3 RRs without a known signer cannot be part of the proof, so
+skip them rather than failing with -ENODATA. Ignore such NSEC3 RRs when
+choosing between the NSEC and NSEC3 proof too, as otherwise a single one
+hides a valid NSEC proof.
+
+Also log a debug message if the proof cannot be established, since so far
+only "validated-wildcard" was logged before the bogus verdict.
+
+Fixes #6699
+
+From 684289139e1aefa40e56f39c67067bdc46ad0a94 Mon Sep 17 00:00:00 2001
+From: Zafer Balkan <zafer@zaferbalkan.com>
+Date: Tue, 22 Dec 2026 21:21:33 +0000
+Subject: [PATCH] resolved: load libcrypto before checking the NSEC3 algorithm
+
+nsec3_is_good() calls EVP_sha1() via nsec3_hash_to_hash_md() to check
+whether the NSEC3 hash algorithm is known. libcrypto is loaded on demand,
+so if nothing has loaded it yet this calls a NULL pointer. Load it first,
+like dnssec_nsec3_hash() does.
+
+Follow-up for 8c3f64e61f
+
+From 791925e3d52b081385ab78aeeda4fac60748c019 Mon Sep 17 00:00:00 2001
+From: Anga205 <github@angadbhalla.com>
+Date: Sun, 6 Dec 2026 06:37:51 +0530
+Subject: [PATCH] resolve: retry without EDNS0 on NXDOMAIN replies lacking a
+ SOA record
+
+Some servers answer EDNS0 queries with an empty authoritative NXDOMAIN
+carrying OPT but no SOA record or EDE, while the same query without
+EDNS0 returns NOERROR with an answer. resolved accepted the NXDOMAIN
+without retrying, so every later lookup failed the same way.
+
+Retry such a reply once at plain UDP by reusing the error-rcode clamp
+machinery. The NXDOMAIN-driven clamp remains transaction-local and is
+not persisted to the server, preventing a bogus reply from pinning a
+recursive upstream at plain UDP and disabling DNSSEC. Strict scope
+DNSSEC mode prevents dropping DO and EDNS0. Replies that do not match
+the quirk retain their existing behavior.
+
+Fixes #45276
+
+From 541b8814be8d9ae8bc1cdaaa9d91a4cd5e311c38 Mon Sep 17 00:00:00 2001
+From: Christian Glombek <c.glombek@cosa.systems>
+Date: Wed, 18 Nov 2026 21:16:01 +0100
+Subject: [PATCH] resolved: skip DNS-SD services left without records
+
+dnssd_update_rrs() drops a service's records before rendering them
+anew, so a service whose name fails to render is left without any.
+That happens to a name with an invalid escape, such as a trailing
+backslash, passed to RegisterService(); to a name that includes the
+hostname, when a hostname change makes it too long; and to a name close
+to the 63-byte label limit, when a conflict rename appends a number.
+Adding the services to a scope then hit an assertion on the missing
+records: a client could crash resolved by registering such a name, and
+a peer by winning a conflict against a 63-byte name.
+
+Skip a service without records there, and in dnssd_signal_conflict(),
+which would dereference its SRV record on the next conflict.
+
+Co-authored-by: Yu Watanabe <yu@amutable.com>
+
+From b8ce6675e9588f4d69607e92f07f1bad0cfc7e19 Mon Sep 17 00:00:00 2001
+From: Lennart Poettering <lennart@poettering.net>
+Date: Fri, 4 Dec 2026 11:52:40 +0100
+Subject: [PATCH] resolved: only dispatch replies to transactions of the
+ matching scope
+
+The transaction table is shared between all scopes and protocols and is
+keyed by the 16-bit packet ID only. When handling LLMNR replies we looked
+up the transaction by ID, but never checked that it actually belongs to
+the LLMNR scope the packet was received on. Hence we might end up passing
+a packet received on the LLMNR socket to a transaction of an entirely
+different scope and protocol, whose reply validation logic makes
+assumptions about the transport the reply was received on that do not
+hold for LLMNR.
+
+Fix that by checking that the transaction's scope matches the scope of
+the incoming packet. Moreover, as an additional safety net, refuse in
+dns_transaction_process_reply() any packet whose protocol doesn't match
+the protocol of the transaction's scope.
+
+[v255 backport note: The positive wildcard proof hunks in resolved-dns-answer.c,
+resolved-dns-dnssec.c, and dnssec_validate_records() in resolved-dns-transaction.c
+are already applied via fix-resolved-check-errors-positive-wildcard-proof.patch
+(PR #526), so those duplicate hunks are dropped here. The v257+ split-out test
+files src/resolve/test-dns-transaction.c and src/resolve/test-dns-scope.c do not
+exist in 255.2, and src/shared/tests.h still lacks the ASSERT_OK/ASSERT_ERROR
+family, so the accompanying test hunks are not backported. The libcrypto dlopen()
+prerequisite (8c3f64e61f) is absent in 255.2, where libcrypto is linked at build
+time, so the nsec3_is_good() dlopen() hunk is not applicable. 255.2 does not
+parse EDE, so the EDNS0 retry quirk approximates the reply checks from the DNS
+header counts and drops the EDE condition.]
+
+diff --git a/src/resolve/resolved-dns-scope.c b/src/resolve/resolved-dns-scope.c
+index fbca6e23..9d8048bf 100644
+--- a/src/resolve/resolved-dns-scope.c
++++ b/src/resolve/resolved-dns-scope.c
+@@ -1571,6 +1571,11 @@ int dns_scope_add_dnssd_services(DnsScope *scope) {
+         scope->announced = false;
+ 
+         HASHMAP_FOREACH(service, scope->manager->dnssd_services) {
++                /* A service whose records failed to render, e.g. after a hostname change made its name
++                 * too long, has none to add. */
++                if (!service->ptr_rr || !service->srv_rr)
++                        continue;
++
+                 service->withdrawn = false;
+ 
+                 r = dns_zone_put(&scope->zone, scope, service->ptr_rr, false);
+diff --git a/src/resolve/resolved-dns-transaction.c b/src/resolve/resolved-dns-transaction.c
+index 72893df0..c89ed394 100644
+--- a/src/resolve/resolved-dns-transaction.c
++++ b/src/resolve/resolved-dns-transaction.c
+@@ -475,8 +475,10 @@ static int dns_transaction_pick_server(DnsTransaction *t) {
+ 
+         /* If we changed the server invalidate the feature level clamping, as the new server might have completely
+          * different properties. */
+-        if (server != t->server)
++        if (server != t->server) {
+                 t->clamp_feature_level_servfail = _DNS_SERVER_FEATURE_LEVEL_INVALID;
++                t->clamp_feature_level_nxdomain = false;
++        }
+ 
+         t->current_feature_level = dns_server_possible_feature_level(server);
+ 
+@@ -1070,6 +1072,14 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
+         if (t->state != DNS_TRANSACTION_PENDING)
+                 return;
+ 
++        /* The protocol specific checks below rely on the packet having been received via the transport
++         * of the transaction's own protocol, hence refuse anything else. */
++        if (p->protocol != t->scope->protocol)
++                return (void) log_debug("Received %s reply packet for %s transaction %" PRIu16 ", ignoring.",
++                                        dns_protocol_to_string(p->protocol),
++                                        dns_protocol_to_string(t->scope->protocol),
++                                        t->id);
++
+         /* Increment the total failure counter only when it is the first attempt at querying and the upstream
+          * server returns a failure response code. This ensures a more accurate count of the number of queries
+          * that received a failure response code, as it doesn't consider retries. */
+@@ -1230,8 +1240,26 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
+         case DNS_PROTOCOL_DNS:
+                 assert(t->server);
+ 
++                /* An authoritative empty NXDOMAIN with OPT received over UDP at an EDNS0 level suggests the
++                 * server cannot handle EDNS0. Under strict DNSSEC the transaction itself cannot drop DO and
++                 * EDNS0 because validation would fail, so no retry is attempted there. See
++                 * https://github.com/systemd/systemd/issues/45276 for the report that motivated this quirk.
++                 * (255.2 does not parse EDE, so the original check for a missing EDE is not applicable and
++                 * the packet contents are approximated from the header section here.) */
++                bool nxdomain_without_soa =
++                        DNS_PACKET_RCODE(p) == DNS_RCODE_NXDOMAIN &&
++                        DNS_PACKET_AA(p) &&
++                        DNS_PACKET_ARCOUNT(p) > 0 &&
++                        DNS_PACKET_ANCOUNT(p) == 0 &&
++                        DNS_PACKET_NSCOUNT(p) == 0 &&
++                        DNS_SERVER_FEATURE_LEVEL_IS_EDNS0(t->current_feature_level) &&
++                        p->ipproto == IPPROTO_UDP &&
++                        t->scope->dnssec_mode != DNSSEC_YES &&
++                        !t->clamp_feature_level_nxdomain;
++
+                 if (!t->bypass &&
+-                    IN_SET(DNS_PACKET_RCODE(p), DNS_RCODE_FORMERR, DNS_RCODE_SERVFAIL, DNS_RCODE_NOTIMP)) {
++                    (IN_SET(DNS_PACKET_RCODE(p), DNS_RCODE_FORMERR, DNS_RCODE_SERVFAIL, DNS_RCODE_NOTIMP) ||
++                     nxdomain_without_soa)) {
+ 
+                         /* Request failed, immediately try again with reduced features */
+ 
+@@ -1252,6 +1280,10 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
+                                 break;
+                         }
+ 
++                        /* Remember whether this clamp is due to an authoritative empty NXDOMAIN with OPT,
++                         * so that it is not made permanent on the server. */
++                        t->clamp_feature_level_nxdomain = nxdomain_without_soa;
++
+                         /* SERVFAIL can happen for many reasons and may be transient.
+                          * To avoid unnecessary downgrades retry once with the initial level.
+                          * Check for clamp_feature_level_servfail having an invalid value as a sign that this is the
+@@ -1264,22 +1296,45 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
+                                 log_debug("Server returned error %s, retrying transaction.",
+                                           FORMAT_DNS_RCODE(DNS_PACKET_RCODE(p)));
+                         } else {
++                                DnsServerFeatureLevel reduced;
++
++                                /* An earlier error-rcode clamp that is still in effect would be lost when
++                                 * the clamp below replaces it. Record the demotion it achieved first. */
++                                if (nxdomain_without_soa &&
++                                    t->clamp_feature_level_servfail != _DNS_SERVER_FEATURE_LEVEL_INVALID)
++                                        dns_server_packet_rcode_downgrade(
++                                                        t->server, t->clamp_feature_level_servfail);
++
+                                 /* Reduce this feature level by one and try again. */
+                                 switch (t->current_feature_level) {
+                                 case DNS_SERVER_FEATURE_LEVEL_TLS_DO:
+-                                        t->clamp_feature_level_servfail = DNS_SERVER_FEATURE_LEVEL_TLS_PLAIN;
++                                        reduced = DNS_SERVER_FEATURE_LEVEL_TLS_PLAIN;
+                                         break;
+                                 case DNS_SERVER_FEATURE_LEVEL_TLS_PLAIN + 1:
+                                         /* Skip plain TLS when TLS is not supported */
+-                                        t->clamp_feature_level_servfail = DNS_SERVER_FEATURE_LEVEL_TLS_PLAIN - 1;
++                                        reduced = DNS_SERVER_FEATURE_LEVEL_TLS_PLAIN - 1;
+                                         break;
+                                 default:
+-                                        t->clamp_feature_level_servfail = t->current_feature_level - 1;
++                                        reduced = t->current_feature_level - 1;
+                                 }
+ 
+-                                log_debug("Server returned error %s, retrying transaction with reduced feature level %s.",
+-                                          FORMAT_DNS_RCODE(DNS_PACKET_RCODE(p)),
+-                                          dns_server_feature_level_to_string(t->clamp_feature_level_servfail));
++                                /* An authoritative empty NXDOMAIN with OPT jumps straight to plain UDP,
++                                 * since clamp_feature_level_nxdomain prevents another NXDOMAIN-driven
++                                 * retry. Other retries remain possible. */
++                                t->clamp_feature_level_servfail =
++                                        nxdomain_without_soa ? DNS_SERVER_FEATURE_LEVEL_UDP : reduced;
++
++                                if (nxdomain_without_soa)
++                                        log_debug("Server returned empty authoritative NXDOMAIN with OPT, "
++                                                  "retrying transaction with reduced feature level %s.",
++                                                  dns_server_feature_level_to_string(
++                                                                  t->clamp_feature_level_servfail));
++                                else
++                                        log_debug("Server returned error %s, retrying transaction with reduced "
++                                                  "feature level %s.",
++                                                  FORMAT_DNS_RCODE(DNS_PACKET_RCODE(p)),
++                                                  dns_server_feature_level_to_string(
++                                                                  t->clamp_feature_level_servfail));
+                         }
+ 
+                         dns_transaction_retry(t, false /* use the same server */);
+@@ -1315,7 +1370,8 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
+                  * rcode and subsequently downgraded the protocol */
+ 
+                 if (IN_SET(DNS_PACKET_RCODE(p), DNS_RCODE_SUCCESS, DNS_RCODE_NXDOMAIN) &&
+-                    t->clamp_feature_level_servfail != _DNS_SERVER_FEATURE_LEVEL_INVALID)
++                    t->clamp_feature_level_servfail != _DNS_SERVER_FEATURE_LEVEL_INVALID &&
++                    !t->clamp_feature_level_nxdomain)
+                         dns_server_packet_rcode_downgrade(t->server, t->clamp_feature_level_servfail);
+ 
+                 /* Report that the OPT RR was missing */
+@@ -1743,7 +1799,8 @@ static int dns_transaction_prepare(DnsTransaction *t, usec_t ts) {
+                  * On the second attempt, if StaleRetentionSec is greater than zero,
+                  * try to answer the question using stale date (honors until property) */
+                 uint64_t query_flags = t->query_flags;
+-                if (t->n_attempts == 1 || t->scope->manager->stale_retention_usec == 0)
++                if (t->n_attempts == 1 || t->scope->manager->stale_retention_usec == 0 ||
++                    t->clamp_feature_level_nxdomain)
+                         query_flags |= SD_RESOLVED_NO_STALE;
+ 
+                 r = dns_cache_lookup(
+diff --git a/src/resolve/resolved-dns-transaction.h b/src/resolve/resolved-dns-transaction.h
+index 2fd8720e..06f2b0df 100644
+--- a/src/resolve/resolved-dns-transaction.h
++++ b/src/resolve/resolved-dns-transaction.h
+@@ -111,6 +111,10 @@ struct DnsTransaction {
+ 
+         bool seen_timeout:1;
+ 
++        /* Set when clamp_feature_level_servfail was applied because of an authoritative empty NXDOMAIN
++         * reply with OPT, rather than an error rcode. Such a clamp is never made permanent on the server. */
++        bool clamp_feature_level_nxdomain:1;
++
+         /* Query candidates this transaction is referenced by and that
+          * shall be notified about this specific transaction
+          * completing. */
+diff --git a/src/resolve/resolved-dnssd.c b/src/resolve/resolved-dnssd.c
+index 386fd041..a214445b 100644
+--- a/src/resolve/resolved-dnssd.c
++++ b/src/resolve/resolved-dnssd.c
+@@ -349,7 +349,8 @@ int dnssd_signal_conflict(Manager *manager, const char *name) {
+                 return 0;
+ 
+         HASHMAP_FOREACH(s, manager->dnssd_services) {
+-                if (s->withdrawn)
++                /* Already awaiting a new name, or without records after a failed render. */
++                if (s->withdrawn || !s->srv_rr)
+                         continue;
+ 
+                 if (dns_name_equal(dns_resource_key_name(s->srv_rr->key), name)) {
+diff --git a/src/resolve/resolved-llmnr.c b/src/resolve/resolved-llmnr.c
+index 9469bdac..524bd5a5 100644
+--- a/src/resolve/resolved-llmnr.c
++++ b/src/resolve/resolved-llmnr.c
+@@ -97,9 +97,17 @@ static int on_llmnr_packet(sd_event_source *s, int fd, uint32_t revents, void *u
+ 
+                 dns_scope_check_conflicts(scope, p);
+ 
++                /* The transaction table is shared between all protocols and scopes, and is keyed by the
++                 * packet ID only. Hence make sure the transaction we found actually belongs to the LLMNR
++                 * scope this packet was received on, and isn't, for example, a classic DNS transaction. */
+                 t = hashmap_get(m->dns_transactions, UINT_TO_PTR(DNS_PACKET_ID(p)));
+-                if (t)
+-                        dns_transaction_process_reply(t, p, false);
++                if (t) {
++                        if (t->scope != scope)
++                                log_debug("Got LLMNR UDP reply packet for transaction %u of a different scope, ignoring.",
++                                          DNS_PACKET_ID(p));
++                        else
++                                dns_transaction_process_reply(t, p, /* encrypted= */ false);
++                }
+ 
+         } else if (dns_packet_validate_query(p) > 0)  {
+                 log_debug("Got LLMNR UDP query packet for id %u", DNS_PACKET_ID(p));

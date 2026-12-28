@@ -1,3 +1,17 @@
+systemd (255.2-4deepin102) unstable; urgency=medium
+
+  * Integrate 28 open deepin-ci-robot backport PRs (#111, #128, #457-#460,
+    #462-#463, #465-#468, #470-#471, #474-#476, #514-#515, #517, #519-#523,
+    #561, #563-#564; #461 excluded as superseded by #462, #536 excluded as
+    superseded by already-merged #542; CVE PRs #106/#130 excluded).
+    Includes quilt conflict resolution for #520 (dropped duplicate positive
+    wildcard proof hunks already merged via #526), added missing diff file
+    headers to #561, refreshed #466 and #467 for zero-fuzz application,
+    fixed 5-argument chaseat() call in test-chase.c (#519), and fixed
+    safe_fork() ret_pid handling in test-argv-util.c (#564).
+
+ -- jiabowen <jiabowen@uniontech.com>  Mon, 28 Dec 2026 11:36:00 +0800
+
 systemd (255.2-4deepin101) unstable; urgency=medium
 
   * Integrate backport PRs #524-#560 (35 PRs, #536 excluded as

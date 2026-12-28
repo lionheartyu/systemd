@@ -1,0 +1,183 @@
+From 183b690c1cb2d5b6fac3ed8628a6739e8d412399 Mon Sep 17 00:00:00 2001
+From: Lennart Poettering <lennart@poettering.net>
+Date: Wed, 16 Dec 2026 23:04:35 +0100
+Subject: [PATCH] logind: only install session controller tracking object once
+ fully set up
+
+session_set_controller() so far allocated the sd_bus_track object
+directly in s->track, before adding the controller's bus name to it. If
+adding the name failed (for example because the peer already went away),
+the empty tracking object stayed around, without any controller being
+set. Since session_drop_controller() exits early if no controller is set
+it would then never be released, its handler would be called again and
+again, and it would continue to reference the Session object even after
+that got freed.
+
+Moreover, when a controller was replaced forcibly,
+session_release_controller() would release the tracking object that had
+just been allocated for the new controller, leaving it untracked.
+
+Fix that by setting up the tracking object in a local variable, and only
+installing it in the Session object once everything succeeded, replacing
+the old one. session_release_controller() no longer touches the tracking
+object, its callers take care of it now. Also, make
+session_drop_controller() always release the tracking object, regardless
+of whether a controller is set.
+
+Add a test for the forced takeover case.
+
+diff --git a/src/login/logind-session.c b/src/login/logind-session.c
+--- a/src/login/logind-session.c
++++ b/src/login/logind-session.c
+@@ -1506,7 +1506,6 @@ static void session_release_controller(S
+                 session_device_free(sd);
+ 
+         s->controller = NULL;
+-        s->track = sd_bus_track_unref(s->track);
+ }
+ 
+ static int on_bus_track(sd_bus_track *track, void *userdata) {
+@@ -1520,6 +1519,7 @@ static int on_bus_track(sd_bus_track *tr
+ }
+ 
+ int session_set_controller(Session *s, const char *sender, bool force, bool prepare) {
++        _cleanup_(sd_bus_track_unrefp) sd_bus_track *track = NULL;
+         _cleanup_free_ char *name = NULL;
+         int r;
+ 
+@@ -1535,12 +1535,13 @@ int session_set_controller(Session *s, c
+         if (!name)
+                 return -ENOMEM;
+ 
+-        s->track = sd_bus_track_unref(s->track);
+-        r = sd_bus_track_new(s->manager->bus, &s->track, on_bus_track, s);
++        /* Set up the new tracking object fully before installing it in the Session object, so that on
++         * failure we never leave a half-initialized one around. */
++        r = sd_bus_track_new(s->manager->bus, &track, on_bus_track, s);
+         if (r < 0)
+                 return r;
+ 
+-        r = sd_bus_track_add_name(s->track, name);
++        r = sd_bus_track_add_name(track, name);
+         if (r < 0)
+                 return r;
+ 
+@@ -1555,13 +1556,12 @@ int session_set_controller(Session *s, c
+          * VT state by now) or reset the VT in case it crashed/exited, too. */
+         if (prepare) {
+                 r = session_prepare_vt(s);
+-                if (r < 0) {
+-                        s->track = sd_bus_track_unref(s->track);
++                if (r < 0)
+                         return r;
+-                }
+         }
+ 
+         session_release_controller(s, true);
++        free_and_replace_full(s->track, track, sd_bus_track_unref);
+         s->controller = TAKE_PTR(name);
+         session_save(s);
+ 
+@@ -1571,10 +1571,13 @@ int session_set_controller(Session *s, c
+ void session_drop_controller(Session *s) {
+         assert(s);
+ 
++        /* Always release the tracking object, even if no controller is set, so that its handler can never
++         * be called with a reference to us anymore. */
++        s->track = sd_bus_track_unref(s->track);
++
+         if (!s->controller)
+                 return;
+ 
+-        s->track = sd_bus_track_unref(s->track);
+         session_set_type(s, s->original_type);
+         session_release_controller(s, false);
+         session_save(s);
+diff --git a/src/login/test-session-properties.c b/src/login/test-session-properties.c
+--- a/src/login/test-session-properties.c
++++ b/src/login/test-session-properties.c
+@@ -13,10 +13,12 @@
+ #include "alloc-util.h"
+ #include "bus-common-errors.h"
+ #include "bus-locator.h"
++#include "bus-util.h"
+ #include "path-util.h"
+ #include "string-util.h"
+ #include "terminal-util.h"
+ #include "tests.h"
++#include "time-util.h"
+ 
+ static const char *arg_tty = NULL;
+ 
+@@ -174,6 +176,71 @@ TEST(set_idle_hint) {
+         assert_se(!idle_hint);
+ }
+ 
++/* Tests org.freedesktop.logind.Session TakeControl with force=true: the new controller must be tracked,
++ * so that control is released again once it disconnects. */
++TEST(take_control_force) {
++        _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus_a = NULL, *bus_b = NULL, *bus_c = NULL;
++        _cleanup_(sd_bus_error_free) sd_bus_error error = SD_BUS_ERROR_NULL;
++        _cleanup_free_ char *type = NULL, *name_a = NULL;
++        const char *unique_a;
++        usec_t deadline;
++        int r;
++
++        assert_se(sd_bus_open_system(&bus_a) >= 0);
++        assert_se(bus_call_method(bus_a, &session, "TakeControl", NULL, NULL, "b", true) >= 0);
++
++        /* A second client may not take control without force ... */
++        assert_se(sd_bus_open_system(&bus_b) >= 0);
++        assert_se(bus_call_method(bus_b, &session, "TakeControl", NULL, NULL, "b", false) == -EBUSY);
++
++        /* ... but may with it */
++        assert_se(bus_call_method(bus_b, &session, "TakeControl", NULL, NULL, "b", true) >= 0);
++
++        assert_se(bus_get_property_string(bus_b, &session, "Type", NULL, &type) >= 0);
++
++        /* The old controller lost control ... */
++        assert_se(bus_call_method(bus_a, &session, "SetType", &error, NULL, "s", type) < 0);
++        assert_se(sd_bus_error_has_name(&error, BUS_ERROR_NOT_IN_CONTROL));
++
++        /* ... and its disconnecting must not affect the new controller, i.e. the old controller's tracking
++         * object must be gone. Wait until the bus broker has processed the disconnect: any
++         * NameOwnerChanged signal it sends to logind for that is then queued before our next call. */
++        assert_se(sd_bus_get_unique_name(bus_a, &unique_a) >= 0);
++        assert_se(name_a = strdup(unique_a));
++        bus_a = sd_bus_flush_close_unref(bus_a);
++
++        deadline = usec_add(now(CLOCK_MONOTONIC), 30 * USEC_PER_SEC);
++        for (;;) {
++                assert_se(now(CLOCK_MONOTONIC) < deadline);
++
++                r = bus_name_has_owner(bus_b, name_a, NULL);
++                assert_se(r >= 0);
++                if (r == 0)
++                        break;
++
++                (void) usleep_safe(100 * USEC_PER_MSEC);
++        }
++
++        assert_se(bus_call_method(bus_b, &session, "SetType", NULL, NULL, "s", type) >= 0);
++
++        /* Once the new controller disconnects, control must be released again */
++        bus_b = sd_bus_flush_close_unref(bus_b);
++
++        assert_se(sd_bus_open_system(&bus_c) >= 0);
++        deadline = usec_add(now(CLOCK_MONOTONIC), 30 * USEC_PER_SEC);
++        for (;;) {
++                r = bus_call_method(bus_c, &session, "TakeControl", NULL, NULL, "b", false);
++                if (r != -EBUSY)
++                        break;
++
++                assert_se(now(CLOCK_MONOTONIC) < deadline);
++                (void) usleep_safe(100 * USEC_PER_MSEC);
++        }
++        assert_se(r >= 0);
++
++        assert_se(bus_call_method(bus_c, &session, "ReleaseControl", NULL, NULL, NULL) >= 0);
++}
++
+ static int intro(void) {
+         if (saved_argc <= 1)
+                 return EXIT_FAILURE;

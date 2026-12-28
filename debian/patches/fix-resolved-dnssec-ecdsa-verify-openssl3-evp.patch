@@ -1,0 +1,145 @@
+From c18ee628a502b5694caade7482be85d0e7cc0284 Mon Sep 17 00:00:00 2001
+From: Yu Watanabe <watanabe.yu+github@gmail.com>
+Date: Tue, 30 Jun 2026 21:05:50 +0900
+Subject: [PATCH] resolved: migrate ECDSA verification to OpenSSL 3 EVP API
+
+OpenSSL 3.0 deprecated low-level Elliptic Curve (EC) key manipulation
+functions (EC_KEY, EC_POINT, EC_GROUP) and direct signature verification
+functions like ECDSA_do_verify().
+
+This commit modernizes dnssec_ecdsa_verify_raw() by transitioning to the
+provider-aware EVP API:
+* Uses OSSL_PARAM arrays and EVP_PKEY_fromdata() to construct the EC
+  public key directly from the raw octet string and curve name, avoiding
+  deprecated EC_POINT parsing.
+* Converts the raw R and S signature components into a DER-encoded ASN.1
+  signature using i2d_ECDSA_SIG(), as required by the modern EVP API.
+* Uses EVP_PKEY_verify() for the actual signature validation.
+
+Additionally, this drops an outdated TODO comment waiting for raw ECDSA
+support in the EVP API, as well as the deprecated warning suppression
+macros and fallback code blocks. Unit tests for ECDSA are now run
+unconditionally.
+
+[v255 backport note: this backport was adapted to the systemd v255.2 tree, which
+still uses the pre-refactor resolved DNSSEC code:
+- dnssec_ecdsa_verify_raw() in v255.2 takes separate (pointer, size) pairs for
+  the signature, hash data and public key instead of struct iovec arguments,
+  so the new EVP based body was rewritten against the v255.2 signature.
+- v255.2 links libcrypto statically and has no dlopen_libcrypto()/DLSYM()
+  wrappers (commit 8c3f64e6 is not present), so the plain OpenSSL symbols
+  (EVP_PKEY_fromdata(), i2d_ECDSA_SIG(), EVP_PKEY_verify(), ...) are used
+  instead of the sym_* indirections.
+- the curve name is obtained with OSSL_EC_curve_nid2name() instead of
+  OBJ_nid2sn(), matching v255.2's ecc_pkey_from_curve_x_y()
+  (src/shared/openssl-util.c) which names OSSL_PKEY_PARAM_GROUP_NAME the
+  same way.
+- log_openssl_errors() is a macro private to src/shared/openssl-util.c in
+  v255.2 (the tree-wide variant only arrives with 6b158b72), so errors are
+  reported with the log_debug_errno(SYNTHETIC_ERRNO(EIO), "...: 0x%lx",
+  ERR_get_error()) style already used by this file.
+- the new EVP path is guarded by OPENSSL_VERSION_MAJOR >= 3 because v255.2
+  still supports building against OpenSSL >= 1.1.0; the deprecated EC_KEY
+  based implementation is kept in the #else branch together with its TODO
+  comment, and the deprecated-declaration pragmas now only cover that legacy
+  branch, exactly like ecc_pkey_from_curve_x_y() does.
+- src/resolve/test-dnssec-crypto.c does not exist in v255.2 (it comes from
+  the never backported gcrypt-to-openssl test split), so the test hunk was
+  dropped.]
+
+---
+ src/resolve/resolved-dns-dnssec.c | 75 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 75 insertions(+)
+
+diff --git a/src/resolve/resolved-dns-dnssec.c b/src/resolve/resolved-dns-dnssec.c
+--- a/src/resolve/resolved-dns-dnssec.c
++++ b/src/resolve/resolved-dns-dnssec.c
+@@ -309,6 +309,80 @@
+         int k;
+ 
+ #if PREFER_OPENSSL
++#if OPENSSL_VERSION_MAJOR >= 3
++        _cleanup_(EVP_PKEY_CTX_freep) EVP_PKEY_CTX *kctx = NULL, *vctx = NULL;
++        _cleanup_(EVP_PKEY_freep) EVP_PKEY *epubkey = NULL;
++        _cleanup_(BN_freep) BIGNUM *r = NULL, *s = NULL;
++        _cleanup_(ECDSA_SIG_freep) ECDSA_SIG *sig = NULL;
++
++        assert(hash_algorithm);
++
++        const char *curve_name = OSSL_EC_curve_nid2name(curve);
++        if (!curve_name)
++                return log_debug_errno(SYNTHETIC_ERRNO(EIO),
++                                       "Unknown curve NID: 0x%lx", ERR_get_error());
++
++        OSSL_PARAM params[] = {
++                OSSL_PARAM_construct_utf8_string(OSSL_PKEY_PARAM_GROUP_NAME, (char*) curve_name, 0),
++                OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PUB_KEY, (void*) key, key_size),
++                OSSL_PARAM_construct_end(),
++        };
++
++        kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
++        if (!kctx)
++                return -ENOMEM;
++
++        if (EVP_PKEY_fromdata_init(kctx) <= 0)
++                return log_debug_errno(SYNTHETIC_ERRNO(EIO),
++                                       "Failed to initialize EC key creation: 0x%lx", ERR_get_error());
++
++        if (EVP_PKEY_fromdata(kctx, &epubkey, EVP_PKEY_PUBLIC_KEY, params) <= 0)
++                return log_debug_errno(SYNTHETIC_ERRNO(EIO),
++                                       "Failed to load EC public key from raw data: 0x%lx", ERR_get_error());
++
++        r = BN_bin2bn(signature_r, signature_r_size, NULL);
++        if (!r)
++                return -EIO;
++
++        s = BN_bin2bn(signature_s, signature_s_size, NULL);
++        if (!s)
++                return -EIO;
++
++        sig = ECDSA_SIG_new();
++        if (!sig)
++                return -ENOMEM;
++
++        if (ECDSA_SIG_set0(sig, r, s) <= 0)
++                return -EIO;
++        r = s = NULL;
++
++        _cleanup_(OPENSSL_freep) void *der_sig = NULL;
++        int der_sig_size = i2d_ECDSA_SIG(sig, (unsigned char**) &der_sig);
++        if (der_sig_size <= 0)
++                return log_debug_errno(SYNTHETIC_ERRNO(EIO),
++                                       "Failed to DER encode ECDSA signature: 0x%lx", ERR_get_error());
++
++        vctx = EVP_PKEY_CTX_new(epubkey, NULL);
++        if (!vctx)
++                return -ENOMEM;
++
++        if (EVP_PKEY_public_check(vctx) <= 0)
++                return log_debug_errno(SYNTHETIC_ERRNO(EIO),
++                                       "EC public key validation failed: 0x%lx", ERR_get_error());
++
++        if (EVP_PKEY_verify_init(vctx) <= 0)
++                return log_debug_errno(SYNTHETIC_ERRNO(EIO),
++                                       "Failed to initialize ECDSA signature verification: 0x%lx", ERR_get_error());
++
++        if (EVP_PKEY_CTX_set_signature_md(vctx, hash_algorithm) <= 0)
++                return log_debug_errno(SYNTHETIC_ERRNO(EIO),
++                                       "Failed to set ECDSA signature digest: 0x%lx", ERR_get_error());
++
++        k = EVP_PKEY_verify(vctx, der_sig, der_sig_size, data, data_size);
++        if (k < 0)
++                return log_debug_errno(SYNTHETIC_ERRNO(EIO),
++                                       "Signature verification failed: 0x%lx", ERR_get_error());
++#else
+ #  pragma GCC diagnostic push
+ #    pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+         _cleanup_(EC_GROUP_freep) EC_GROUP *ec_group = NULL;
+@@ -374,6 +448,7 @@
+                                        "Signature verification failed: 0x%lx", ERR_get_error());
+ 
+ #  pragma GCC diagnostic pop
++#endif
+ #else
+         gcry_sexp_t public_key_sexp = NULL, data_sexp = NULL, signature_sexp = NULL;
+         gcry_mpi_t q = NULL, r = NULL, s = NULL;

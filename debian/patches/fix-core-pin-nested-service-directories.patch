@@ -1,0 +1,417 @@
+From 45593cae99213e001dd25bce2fc219e7610e71a4 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Zbigniew=20J=C4=99drzejewski-Szmek?= <zbyszek@amutable.com>
+Date: Tue, 15 Dec 2026 17:06:46 +0100
+Subject: [PATCH] core: pin nested service directories before changing
+ ownership (#45385)
+
+Walk descendants from the configured outer directory fd without
+following symlinks. Use the pinned directory for mode, ownership, ID
+mapping and quota operations so a service cannot redirect them by
+renaming a path component.
+
+Follow-up for a1164ae3805646048d4712f5a9e2de16b6faf6fa
+
+[v255 backport note:
+ - The referenced prerequisite a1164ae3805646048d4712f5a9e2de16b6faf6fa
+   ("core: chown() StateDirectory= and friends recursively when starting a
+   service") is already part of 255.2 (path_chown_recursive()/
+   fd_chown_recursive()), hence it contributes no hunks of its own.
+ - src/basic/namespace-util.[ch] hunks dropped: is_idmapping_supported()
+   does not exist in 255.2 (exec directory ID-mapping support arrived
+   later), so neither the _at() variant nor the accompanying
+   setup_exec_directory() idmapping check is backported.
+ - Quota hunks dropped: 255.2 has no ExecDirectoryQuota=,
+   apply_exec_quotas(), read_fs_xattr_fd() or quota_* helpers.
+ - exec_directory_open_nested() adapted to the 255.2 chase/mkdir APIs:
+   chase_and_open_parent_at() takes no root fd and mkdirat_label() takes no
+   label context. CHASE_MKDIR_0755_LABEL uses the free bit 1 << 13
+   (1 << 12 is CHASE_EXTRACT_FILENAME here), and XO_LABEL is passed to the
+   existing xopenat() (upstream's xopenat_full()).
+ - The recursive chown now runs through fd_reopen()+fd_chown_recursive()
+   and the mode change through chmod_and_chown_at() on the pinned
+   directory fd instead of path_chown_recursive()/chmod_and_chown().
+ - EXEC_DIRECTORY_ONLY_CREATE item flags do not exist in 255.2; the
+   equivalent ExecDirectoryItem.only_create bool plus a
+   RUNTIME_SCOPE_SYSTEM gate are used, and
+   EXEC_DIRECTORY_TYPE_SHALL_CHOWN() is expressed as
+   type == EXEC_DIRECTORY_CONFIGURATION.
+ - Tests: upstream adds src/test/test-exec-directory.c,
+   src/test/test-label.c and test/units/TEST-23-UNIT-FILE.statedir.sh,
+   none of which exist in 255.2; the regression test is appended to the
+   existing test/units/testsuite-23.statedir.sh instead. The
+   test-namespace.c idmapping hunk is dropped together with the
+   namespace-util change.]
+diff --git a/man/systemd.exec.xml b/man/systemd.exec.xml
+index 439ee907..c0fc1fba 100644
+--- a/man/systemd.exec.xml
++++ b/man/systemd.exec.xml
+@@ -1516,6 +1516,11 @@ CapabilityBoundingSet=~CAP_B CAP_C</programlisting>
+         <varname>CacheDirectoryMode=</varname>, <varname>LogsDirectoryMode=</varname> and
+         <varname>ConfigurationDirectoryMode=</varname>.</para>
+ 
++        <para>When a system unit specifies both a directory and one of its descendants, for example
++        <varname>StateDirectory=app app/data/db</varname>, the components below the outer directory
++        (<filename>data</filename> and <filename>db</filename> in this example) must be directories,
++        not symbolic links.</para>
++
+         <para>These options imply <varname>BindPaths=</varname> for the specified paths. When combined with
+         <varname>RootDirectory=</varname> or <varname>RootImage=</varname> these paths always reside on the host and
+         are mounted from there into the unit's file system namespace.</para>
+diff --git a/src/basic/chase.c b/src/basic/chase.c
+index cdc0d0b0..69dd177b 100644
+--- a/src/basic/chase.c
++++ b/src/basic/chase.c
+@@ -377,7 +377,7 @@ int chaseat(int dir_fd, const char *path, ChaseFlags flags, char **ret_path, int
+                                 child = xopenat(fd,
+                                                 first,
+                                                 O_DIRECTORY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,
+-                                                /* xopen_flags = */ 0,
++                                                FLAGS_SET(flags, CHASE_MKDIR_0755_LABEL) ? XO_LABEL : 0,
+                                                 0755);
+                                 if (child < 0)
+                                         return child;
+diff --git a/src/basic/chase.h b/src/basic/chase.h
+index cfc714b9..51628f65 100644
+--- a/src/basic/chase.h
++++ b/src/basic/chase.h
+@@ -33,6 +33,7 @@ typedef enum ChaseFlags {
+                                              * when internally call chase(), hence CHASE_MKDIR_0755 can be
+                                              * safely set without CHASE_NONEXISTENT and CHASE_PARENT. */
+         CHASE_EXTRACT_FILENAME   = 1 << 12, /* Only return the last component of the resolved path */
++        CHASE_MKDIR_0755_LABEL   = CHASE_MKDIR_0755 | (1 << 13), /* Apply MAC labels to the directories we create. */
+ } ChaseFlags;
+ 
+ bool unsafe_transition(const struct stat *a, const struct stat *b);
+diff --git a/src/core/exec-invoke.c b/src/core/exec-invoke.c
+index 9535b8f8..a36eb8a0 100644
+--- a/src/core/exec-invoke.c
++++ b/src/core/exec-invoke.c
+@@ -38,6 +38,7 @@
+ #include "execute.h"
+ #include "exit-status.h"
+ #include "fd-util.h"
++#include "fs-util.h"
+ #include "hexdecoct.h"
+ #include "io-util.h"
+ #include "iovec-util.h"
+@@ -2334,8 +2335,14 @@ static int setup_exec_directory(
+                         gid = 0;
+         }
+ 
++        _cleanup_close_ int outer_fd = -EBADF;
++        const char *outer = NULL;
++
+         for (size_t i = 0; i < context->directories[type].n_items; i++) {
++                _cleanup_close_ int target_fd = -EBADF;
+                 _cleanup_free_ char *p = NULL, *pp = NULL;
++                bool nested = params->runtime_scope == RUNTIME_SCOPE_SYSTEM && context->directories[type].items[i].only_create,
++                     existing = false;
+ 
+                 p = path_join(params->prefix[type], context->directories[type].items[i].path);
+                 if (!p) {
+@@ -2343,9 +2350,13 @@ static int setup_exec_directory(
+                         goto fail;
+                 }
+ 
+-                r = mkdir_parents_label(p, 0755);
+-                if (r < 0)
+-                        goto fail;
++                if (!nested) {
++                        outer = context->directories[type].items[i].path;
++                        outer_fd = safe_close(outer_fd);
++                        r = mkdir_parents_label(p, 0755);
++                        if (r < 0)
++                                goto fail;
++                }
+ 
+                 if (IN_SET(type, EXEC_DIRECTORY_STATE, EXEC_DIRECTORY_LOGS) && params->runtime_scope == RUNTIME_SCOPE_USER) {
+ 
+@@ -2402,7 +2413,39 @@ static int setup_exec_directory(
+                                 log_exec_warning_errno(context, params, r, "Unable to detect whether unit state directory '%s' is missing, assuming it is: %m", p);
+                 }
+ 
+-                if (exec_directory_is_private(context, type)) {
++                if (nested) {
++                        /* The sorted list puts the outermost configured directory before its descendants.
++                         * Its fd already accounts for any DynamicUser= migration or symlink. */
++                        const char *suffix = outer ? path_startswith(context->directories[type].items[i].path, outer) : NULL;
++                        if (isempty(suffix) || outer_fd < 0) {
++                                r = log_debug_errno(SYNTHETIC_ERRNO(EINVAL),
++                                                    "Missing outer directory for nested %s= entry '%s'.",
++                                                    exec_directory_type_to_string(type), context->directories[type].items[i].path);
++                                goto fail;
++                        }
++
++                        if (type == EXEC_DIRECTORY_CONFIGURATION) {
++                                /* Existing configuration directories may be symlinks: we only inspect
++                                 * their mode. Never follow a symlink to create a missing directory. */
++                                target_fd = xopenat(outer_fd, suffix, O_PATH|O_DIRECTORY, /* xopen_flags = */ 0, /* mode = */ 0);
++                                if (target_fd < 0 && target_fd != -ENOENT) {
++                                        r = log_debug_errno(target_fd, "Failed to open configuration directory '%s': %m",
++                                                            context->directories[type].items[i].path);
++                                        goto fail;
++                                }
++                                existing = target_fd >= 0;
++                        }
++
++                        if (!existing) {
++                                target_fd = exec_directory_open_nested(outer_fd, suffix, context->directories[type].mode, &existing);
++                                if (target_fd < 0) {
++                                        r = log_debug_errno(target_fd, "Failed to set up nested %s= entry '%s': %m",
++                                                            exec_directory_type_to_string(type), context->directories[type].items[i].path);
++                                        goto fail;
++                                }
++                        }
++
++                } else if (exec_directory_is_private(context, type)) {
+                         /* So, here's one extra complication when dealing with DynamicUser=1 units. In that
+                          * case we want to avoid leaving a directory around fully accessible that is owned by
+                          * a dynamic user whose UID is later on reused. To lock this down we use the same
+@@ -2473,24 +2516,12 @@ static int setup_exec_directory(
+                                         goto fail;
+                         }
+ 
+-                        if (!context->directories[type].items[i].only_create) {
+-                                /* And link it up from the original place.
+-                                 * Notes
+-                                 * 1) If a mount namespace is going to be used, then this symlink remains on
+-                                 *    the host, and a new one for the child namespace will be created later.
+-                                 * 2) It is not necessary to create this symlink when one of its parent
+-                                 *    directories is specified and already created. E.g.
+-                                 *        StateDirectory=foo foo/bar
+-                                 *    In that case, the inode points to pp and p for "foo/bar" are the same:
+-                                 *        pp = "/var/lib/private/foo/bar"
+-                                 *        p = "/var/lib/foo/bar"
+-                                 *    and, /var/lib/foo is a symlink to /var/lib/private/foo. So, not only
+-                                 *    we do not need to create the symlink, but we cannot create the symlink.
+-                                 *    See issue #24783. */
+-                                r = symlink_idempotent(pp, p, true);
+-                                if (r < 0)
+-                                        goto fail;
+-                        }
++                        /* Link it from the original place. If a mount namespace is used, this symlink
++                         * remains on the host and a new one is created in the child namespace. Nested
++                         * entries never reach this branch, hence the symlink may always be created. */
++                        r = symlink_idempotent(pp, p, true);
++                        if (r < 0)
++                                goto fail;
+ 
+                 } else {
+                         _cleanup_free_ char *target = NULL;
+@@ -2543,39 +2574,49 @@ static int setup_exec_directory(
+                         }
+ 
+                         r = mkdir_label(p, context->directories[type].mode);
+-                        if (r < 0) {
+-                                if (r != -EEXIST)
+-                                        goto fail;
++                        if (r < 0 && r != -EEXIST)
++                                goto fail;
++                        existing = r == -EEXIST;
++                }
+ 
+-                                if (type == EXEC_DIRECTORY_CONFIGURATION) {
+-                                        struct stat st;
++                const char *target_dir = pp ?: p;
+ 
+-                                        /* Don't change the owner/access mode of the configuration directory,
+-                                         * as in the common case it is not written to by a service, and shall
+-                                         * not be writable. */
++                if (existing && type == EXEC_DIRECTORY_CONFIGURATION) {
++                        struct stat st;
+ 
+-                                        r = RET_NERRNO(stat(p, &st));
+-                                        if (r < 0)
+-                                                goto fail;
++                        /* Don't change the owner/access mode of the configuration directory,
++                         * as in the common case it is not written to by a service, and shall
++                         * not be writable. */
+ 
+-                                        /* Still complain if the access mode doesn't match */
+-                                        if (((st.st_mode ^ context->directories[type].mode) & 07777) != 0)
+-                                                log_exec_warning(context,
+-                                                                 params,
+-                                                                 "%s \'%s\' already exists but the mode is different. "
+-                                                                 "(File system: %o %sMode: %o)",
+-                                                                 exec_directory_type_to_string(type), context->directories[type].items[i].path,
+-                                                                 st.st_mode & 07777, exec_directory_type_to_string(type), context->directories[type].mode & 07777);
++                        if (target_fd < 0)
++                                target_fd = r = xopenat(AT_FDCWD, target_dir, O_PATH|O_DIRECTORY, /* xopen_flags = */ 0, /* mode = */ 0);
++                        if (r < 0)
++                                goto fail;
+ 
+-                                        continue;
+-                                }
+-                        }
++                        r = RET_NERRNO(fstat(target_fd, &st));
++                        if (r < 0)
++                                goto fail;
++
++                        /* Still complain if the access mode doesn't match */
++                        if (((st.st_mode ^ context->directories[type].mode) & 07777) != 0)
++                                log_exec_warning(context,
++                                                 params,
++                                                 "%s \'%s\' already exists but the mode is different. "
++                                                 "(File system: %o %sMode: %o)",
++                                                 exec_directory_type_to_string(type), context->directories[type].items[i].path,
++                                                 st.st_mode & 07777, exec_directory_type_to_string(type), context->directories[type].mode & 07777);
++
++                        if (!nested)
++                                outer_fd = TAKE_FD(target_fd);
++                        continue;
+                 }
+ 
+-                /* Lock down the access mode (we use chmod_and_chown() to make this idempotent. We don't
+-                 * specify UID/GID here, so that path_chown_recursive() can optimize things depending on the
++                /* Lock down the access mode (we use chmod_and_chown_at() to make this idempotent. We don't
++                 * specify UID/GID here, so that fd_chown_recursive() can optimize things depending on the
+                  * current UID/GID ownership.) */
+-                r = chmod_and_chown(pp ?: p, context->directories[type].mode, UID_INVALID, GID_INVALID);
++                int atfd = target_fd >= 0 ? target_fd : AT_FDCWD;
++                const char *name = target_fd >= 0 ? NULL : target_dir;
++                r = chmod_and_chown_at(atfd, name, context->directories[type].mode, UID_INVALID, GID_INVALID);
+                 if (r < 0)
+                         goto fail;
+ 
+@@ -2584,12 +2625,26 @@ static int setup_exec_directory(
+                 if (params->runtime_scope != RUNTIME_SCOPE_SYSTEM)
+                         continue;
+ 
++                if (target_fd < 0) {
++                        target_fd = r = xopenat(AT_FDCWD, target_dir, O_PATH|O_DIRECTORY, /* xopen_flags = */ 0, /* mode = */ 0);
++                        if (r < 0)
++                                goto fail;
++                }
++
+                 /* Then, change the ownership of the whole tree, if necessary. When dynamic users are used we
+                  * drop the suid/sgid bits, since we really don't want SUID/SGID files for dynamic UID/GID
+-                 * assignments to exist. */
+-                r = path_chown_recursive(pp ?: p, uid, gid, context->dynamic_user ? 01777 : 07777, AT_SYMLINK_FOLLOW);
++                 * assignments to exist. Operate on the pinned directory fd, so that a service cannot redirect
++                 * the recursive chown by renaming a path component. */
++                _cleanup_close_ int fd = r = fd_reopen(target_fd, O_RDONLY|O_DIRECTORY|O_NOATIME);
+                 if (r < 0)
+                         goto fail;
++
++                r = fd_chown_recursive(fd, uid, gid, context->dynamic_user ? 01777 : 07777);
++                if (r < 0)
++                        goto fail;
++
++                if (!nested)
++                        outer_fd = TAKE_FD(target_fd);
+         }
+ 
+         /* If we are not going to run in a namespace, set up the symlinks - otherwise
+diff --git a/src/core/execute.c b/src/core/execute.c
+index b360ac5a..79456f83 100644
+--- a/src/core/execute.c
++++ b/src/core/execute.c
+@@ -23,6 +23,7 @@
+ #include "cap-list.h"
+ #include "capability-util.h"
+ #include "cgroup-setup.h"
++#include "chase.h"
+ #include "constants.h"
+ #include "cpu-set-util.h"
+ #include "dev-setup.h"
+@@ -37,6 +38,7 @@
+ #include "fd-util.h"
+ #include "fileio.h"
+ #include "format-util.h"
++#include "fs-util.h"
+ #include "glob-util.h"
+ #include "hexdecoct.h"
+ #include "ioprio-util.h"
+@@ -2635,6 +2637,36 @@ void exec_directory_sort(ExecDirectory *d) {
+                         }
+ }
+ 
++int exec_directory_open_nested(int parent_fd, const char *path, mode_t mode, bool *ret_existing) {
++        _cleanup_free_ char *name = NULL;
++        _cleanup_close_ int pfd = -EBADF;
++        int r;
++
++        assert(parent_fd >= 0);
++        assert(path);
++        assert(ret_existing);
++
++        if (!path_is_safe(path))
++                return -EINVAL;
++
++        /* Pin the parent without following service-controlled links. Create the final directory
++         * separately: it has its own mode and the caller needs to know whether it already existed. */
++        pfd = chase_and_open_parent_at(parent_fd, path, CHASE_PROHIBIT_SYMLINKS|CHASE_MKDIR_0755_LABEL, &name);
++        if (pfd < 0)
++                return pfd;
++
++        r = mkdirat_label(pfd, name, mode);
++        if (r < 0 && r != -EEXIST)
++                return r;
++
++        int fd = xopenat(pfd, name, O_PATH|O_DIRECTORY|O_NOFOLLOW, /* xopen_flags = */ 0, /* mode = */ 0);
++        if (fd < 0)
++                return fd;
++
++        *ret_existing = r == -EEXIST;
++        return fd;
++}
++
+ ExecCleanMask exec_clean_mask_from_string(const char *s) {
+         ExecDirectoryType t;
+ 
+diff --git a/src/core/execute.h b/src/core/execute.h
+index 5a6927aa..9a6d52c6 100644
+--- a/src/core/execute.h
++++ b/src/core/execute.h
+@@ -565,6 +565,7 @@ bool exec_context_get_cpu_affinity_from_numa(const ExecContext *c);
+ void exec_directory_done(ExecDirectory *d);
+ int exec_directory_add(ExecDirectory *d, const char *path, const char *symlink);
+ void exec_directory_sort(ExecDirectory *d);
++int exec_directory_open_nested(int parent_fd, const char *path, mode_t mode, bool *ret_existing);
+ bool exec_directory_is_private(const ExecContext *context, ExecDirectoryType type);
+ 
+ ExecCleanMask exec_clean_mask_from_string(const char *s);
+diff --git a/test/units/testsuite-23.statedir.sh b/test/units/testsuite-23.statedir.sh
+index b592314a..a2a36547 100755
+--- a/test/units/testsuite-23.statedir.sh
++++ b/test/units/testsuite-23.statedir.sh
+@@ -58,3 +58,39 @@ systemd-run --user -p StateDirectory=foo -p ConfigurationDirectory=foo --wait /b
+ 
+ rm "$HOME"/.local/state/foo
+ rmdir "$HOME"/.config/foo
++
++# Nested StateDirectory= entries must not be redirected through symlinks created by the service
++mkdir -p /tmp/testsuite-23-nested-canary/victim /tmp/testsuite-23-nested-canary/target/db
++echo secret >/tmp/testsuite-23-nested-canary/victim/secret
++echo secret >/tmp/testsuite-23-nested-canary/target/db/secret
++chmod 0700 /tmp/testsuite-23-nested-canary/victim /tmp/testsuite-23-nested-canary/target/db
++chmod 0600 /tmp/testsuite-23-nested-canary/victim/secret /tmp/testsuite-23-nested-canary/target/db/secret
++
++# Control: a legitimate nested StateDirectory= works, also across restarts
++systemd-run --wait -p User=testuser -p Group=testuser \
++    -p "StateDirectory=testsuite-23-nested testsuite-23-nested/sub" true
++systemd-run --wait -p User=testuser -p Group=testuser \
++    -p "StateDirectory=testsuite-23-nested testsuite-23-nested/sub" true
++test -d /var/lib/testsuite-23-nested/sub
++test "$(stat -c '%U:%G' /var/lib/testsuite-23-nested)" = "testuser:testuser"
++test "$(stat -c '%U:%G' /var/lib/testsuite-23-nested/sub)" = "testuser:testuser"
++
++# Replace the nested directory with a symlink: the service must fail, and the target must be untouched
++runas testuser bash -c "rm -rf /var/lib/testsuite-23-nested/sub && ln -s /tmp/testsuite-23-nested-canary/victim /var/lib/testsuite-23-nested/sub"
++(! systemd-run --wait --unit=testsuite-23-nested -p User=testuser -p Group=testuser \
++    -p "StateDirectory=testsuite-23-nested testsuite-23-nested/sub" true)
++systemctl reset-failed testsuite-23-nested.service
++test "$(stat -c '%U:%G %a' /tmp/testsuite-23-nested-canary/victim)" = "root:root 700"
++test "$(stat -c '%U:%G %a' /tmp/testsuite-23-nested-canary/victim/secret)" = "root:root 600"
++
++# Same for an intermediate component
++systemd-run --wait -p User=testuser -p Group=testuser \
++    -p "StateDirectory=testsuite-23-nested testsuite-23-nested/data/db" true
++runas testuser bash -c "mv /var/lib/testsuite-23-nested/data /var/lib/testsuite-23-nested/data.old && ln -s /tmp/testsuite-23-nested-canary/target /var/lib/testsuite-23-nested/data"
++(! systemd-run --wait --unit=testsuite-23-nested -p User=testuser -p Group=testuser \
++    -p "StateDirectory=testsuite-23-nested testsuite-23-nested/data/db" true)
++systemctl reset-failed testsuite-23-nested.service
++test "$(stat -c '%U:%G %a' /tmp/testsuite-23-nested-canary/target/db)" = "root:root 700"
++test "$(stat -c '%U:%G %a' /tmp/testsuite-23-nested-canary/target/db/secret)" = "root:root 600"
++
++rm -rf /var/lib/testsuite-23-nested /tmp/testsuite-23-nested-canary

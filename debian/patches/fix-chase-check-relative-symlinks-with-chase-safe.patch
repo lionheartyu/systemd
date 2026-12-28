@@ -1,0 +1,159 @@
+From b969683fd88cd2b9f98582f9a67433237c9fc885 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Wed, 9 Dec 2026 11:34:14 +0100
+Subject: [PATCH] chase: check relative symlinks against their directory with
+ CHASE_SAFE
+
+With CHASE_SAFE chaseat() checks every component against the directory
+it was found in and an absolute symlink against the root directory it
+starts over from. But a relative symlink is never compared with where it
+leads. Its target is walked from the directory the symlink is in, so an
+unprivileged user's
+
+    /tmp/app -> ../etc
+
+takes a privileged walk from /tmp into /etc with nothing but root-owned
+steps, while the absolute variant is refused. systemd-tmpfiles and
+PIDFile= rely on CHASE_SAFE for exactly this.
+
+Instead, check the symlink against the directory its relative target
+starts at, the same way an absolute one is checked against the root
+directory. That also refuses an unprivileged user's relative symlink in
+a root-owned directory that leads to the user's own files, which is what
+we already do for the absolute variant.
+
+[v255.2 backport note]
+Combined backport of upstream commits:
+  3309992ad4b8636ff2dcf12a8ae83de4f73c3d48 (PR #45246)
+  b969683fd88cd2b9f98582f9a67433237c9fc885 (PR #45335)
+  8531e81e8fb181e4ef47320882ebe2f49ca9ef23 (PR #45335, squashed fix + test)
+Adaptations for v255.2:
+  - Upstream 3309992 requires the ChaseLevels/ChaseHandles bookkeeping and the
+    root_fd-based chaseat() introduced after v255, neither of which exists in
+    255.2 (chaseat() has no root_fd and always reopens ".."). Its hunks are
+    dropped; the inode-reuse issue it addresses cannot occur here.
+  - The fix is re-applied to the 255.2 chaseat() loop: the relative-symlink
+    branch now checks the symlink against the directory it was found in,
+    mirroring the existing absolute-symlink check against root_fd.
+  - The test is adapted to the 255.2 test API (assert_se() instead of
+    ASSERT_OK()/ASSERT_ERROR(), 5-argument xopenat(), running_in_userns()
+    instead of userns_has_single_user()).
+diff --git a/src/basic/chase.c b/src/basic/chase.c
+index b0592c53..6df3d544 100644
+--- a/src/basic/chase.c
++++ b/src/basic/chase.c
+@@ -449,6 +449,12 @@ int chaseat(int dir_fd, const char *path, ChaseFlags flags, char **ret_path, int
+                                 r = free_and_strdup(&done, need_absolute ? "/" : NULL);
+                                 if (r < 0)
+                                         return r;
++                        } else if (FLAGS_SET(flags, CHASE_SAFE) && unsafe_transition(&st_child, &st)) {
++                                /* A relative destination is walked from the directory the symlink is in, so check
++                                 * the symlink against that directory, like the absolute variant above checks it
++                                 * against the root directory. Otherwise an unprivileged user could plant e.g.
++                                 * /tmp/app -> ../etc and have a privileged walk modify files in /etc. */
++                                return log_unsafe_transition(child, fd, path, flags);
+                         }
+ 
+                         /* Prefix what's left to do with what we just read, and start the loop again, but
+diff --git a/src/test/test-chase.c b/src/test/test-chase.c
+index dbbc99bf..dad54dfd 100644
+--- a/src/test/test-chase.c
++++ b/src/test/test-chase.c
+@@ -1,19 +1,24 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+ 
++#include <fcntl.h>
+ #include <unistd.h>
+ 
+ #include "alloc-util.h"
+ #include "chase.h"
+ #include "dirent-util.h"
+ #include "fd-util.h"
++#include "fileio.h"
+ #include "fs-util.h"
+ #include "id128-util.h"
+ #include "mkdir.h"
+ #include "path-util.h"
+ #include "rm-rf.h"
+ #include "string-util.h"
++#include "strv.h"
+ #include "tests.h"
+ #include "tmpfile-util.h"
++#include "user-util.h"
++#include "virt.h"
+ 
+ static const char *arg_test_dir = NULL;
+ 
+@@ -748,6 +753,72 @@ TEST(trailing_dot_dot) {
+         assert_se(path_equal(fdpath, expected2));
+ }
+ 
++TEST(chase_safe_relative_symlinks) {
++        /* An unprivileged user's relative symlinks in a root-owned directory, as planted in /tmp. CHASE_SAFE
++         * must refuse to follow them wherever they lead, just like an absolute one. */
++        _cleanup_(rm_rf_physical_and_freep) char *t = NULL;
++        _cleanup_free_ char *etc = NULL;
++        _cleanup_close_ int tfd = -EBADF, dfd = -EBADF, hfd = -EBADF;
++        const char *p;
++
++        if (geteuid() != 0 || running_in_userns() != 0)
++                return (void) log_tests_skipped("not root or in a user namespace with a single user");
++
++        assert_se((tfd = mkdtemp_open(/* template= */ NULL, /* flags= */ 0, &t)) >= 0);
++        assert_se(mkdirat(tfd, "etc", 0755) >= 0);
++        assert_se(write_string_file_at(tfd, "etc/secret", "secret", WRITE_STRING_FILE_CREATE) >= 0);
++
++        /* Not sticky, or fs.protected_symlinks refuses the trailing ones even without CHASE_SAFE */
++        assert_se(mkdirat(tfd, "tmp", 0755) >= 0);
++        assert_se((dfd = xopenat(tfd, "tmp", O_DIRECTORY, /* xopen_flags= */ 0, /* mode= */ 0)) >= 0);
++
++        etc = ASSERT_PTR(path_join(t, "etc"));
++        assert_se(symlinkat("../etc", dfd, "up") >= 0);
++        assert_se(symlinkat(".", dfd, "dot") >= 0);
++        assert_se(symlinkat("own", dfd, "to-own") >= 0);
++        assert_se(symlinkat(etc, dfd, "abs") >= 0);
++        assert_se(write_string_file_at(dfd, "own", "own", WRITE_STRING_FILE_CREATE) >= 0);
++        FOREACH_STRING(s, "up", "dot", "to-own", "abs", "own")
++                assert_se(fchownat(dfd, s, UID_NOBODY, GID_NOBODY, AT_SYMLINK_NOFOLLOW) >= 0);
++        assert_se(symlinkat("../etc", dfd, "root-up") >= 0);
++
++        /* Out of the directory through ".." */
++        p = strjoina(t, "/tmp/up/secret");
++        assert_se(chase(p, /* root= */ NULL, /* flags= */ 0, /* ret_path= */ NULL, /* ret_fd= */ NULL) >= 0);
++        assert_se(chase(p, /* root= */ NULL, CHASE_SAFE, /* ret_path= */ NULL, /* ret_fd= */ NULL) == -ENOLINK);
++        assert_se(chaseat(tfd, "tmp/up/secret", CHASE_SAFE, /* ret_path= */ NULL, /* ret_fd= */ NULL) == -ENOLINK);
++
++        /* Back to the directory itself, without another step to check */
++        p = strjoina(t, "/tmp/dot");
++        assert_se(chase(p, /* root= */ NULL, CHASE_SAFE, /* ret_path= */ NULL, /* ret_fd= */ NULL) == -ENOLINK);
++
++        /* Even to a file of the same user, like the absolute variant */
++        p = strjoina(t, "/tmp/to-own");
++        assert_se(chase(p, /* root= */ NULL, /* flags= */ 0, /* ret_path= */ NULL, /* ret_fd= */ NULL) >= 0);
++        assert_se(chase(p, /* root= */ NULL, CHASE_SAFE, /* ret_path= */ NULL, /* ret_fd= */ NULL) == -ENOLINK);
++        p = strjoina(t, "/tmp/abs/secret");
++        assert_se(chase(p, /* root= */ NULL, CHASE_SAFE, /* ret_path= */ NULL, /* ret_fd= */ NULL) == -ENOLINK);
++
++        /* The symlink itself, not followed */
++        p = strjoina(t, "/tmp/up");
++        assert_se(chase(p, /* root= */ NULL, CHASE_SAFE|CHASE_NOFOLLOW, /* ret_path= */ NULL, /* ret_fd= */ NULL) >= 0);
++
++        /* root's own relative symlink */
++        p = strjoina(t, "/tmp/root-up/secret");
++        assert_se(chase(p, /* root= */ NULL, CHASE_SAFE, /* ret_path= */ NULL, /* ret_fd= */ NULL) >= 0);
++
++        /* The user's relative symlink in the user's own directory */
++        assert_se(mkdirat(tfd, "home", 0755) >= 0);
++        assert_se((hfd = xopenat(tfd, "home", O_DIRECTORY, /* xopen_flags= */ 0, /* mode= */ 0)) >= 0);
++        assert_se(write_string_file_at(hfd, "file", "file", WRITE_STRING_FILE_CREATE) >= 0);
++        assert_se(symlinkat("file", hfd, "link") >= 0);
++        FOREACH_STRING(s, "file", "link")
++                assert_se(fchownat(hfd, s, UID_NOBODY, GID_NOBODY, AT_SYMLINK_NOFOLLOW) >= 0);
++        assert_se(fchown(hfd, UID_NOBODY, GID_NOBODY) >= 0);
++        p = strjoina(t, "/home/link");
++        assert_se(chase(p, /* root= */ NULL, CHASE_SAFE, /* ret_path= */ NULL, /* ret_fd= */ NULL) >= 0);
++}
++
+ static int intro(void) {
+         arg_test_dir = saved_argv[1];
+         return EXIT_SUCCESS;

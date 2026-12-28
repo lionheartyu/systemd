@@ -1,0 +1,51 @@
+From 7a26ac1a1639e218e73f833074165c1b285769ac Mon Sep 17 00:00:00 2001
+From: Skye Soss <skye@soss.website>
+Date: Sat, 26 Dec 2026 15:00:20 -0600
+Subject: [PATCH] nspawn: set default resource limits with --settings=no
+
+We set all resource limits of the payload explicitly, so that they don't
+depend on those of the caller. To find out which ones the user configured,
+initialize_rlimits() checks arg_settings_mask. But --settings=no sets the
+mask for all settings, so that .nspawn files are ignored, and hence no
+defaults are filled in: the payload inherits the limits of the caller.
+
+And with debug logging enabled nspawn crashes, because it logs the limits
+regardless of whether there are any:
+
+  ../src/basic/rlimit-util.c:297: rlimit_format: Assertion `rl' failed.
+
+Check whether there's a limit instead. That's the case for limits from the
+command line and from .nspawn files.
+
+Follow-up for bf428efb0776d45f12ac81dc67463663f92b552f
+
+diff --git a/src/nspawn/nspawn.c b/src/nspawn/nspawn.c
+index 4bb63a60dc..ba5cd59213 100644
+--- a/src/nspawn/nspawn.c
++++ b/src/nspawn/nspawn.c
+@@ -6173,7 +6173,7 @@ static int initialize_rlimits(void) {
+ 
+         for (rl = 0; rl < _RLIMIT_MAX; rl++) {
+                 /* Let's only fill in what the user hasn't explicitly configured anyway */
+-                if ((arg_settings_mask & (SETTING_RLIMIT_FIRST << rl)) == 0) {
++                if (!arg_rlimit[rl]) {
+                         const struct rlimit *v;
+                         struct rlimit buffer;
+ 
+diff --git a/test/units/testsuite-13.nspawn.sh b/test/units/testsuite-13.nspawn.sh
+--- a/test/units/testsuite-13.nspawn.sh
++++ b/test/units/testsuite-13.nspawn.sh
+@@ -279,6 +279,12 @@
+     systemd-nspawn --resolv-conf=help
+     systemd-nspawn --timezone=help
+ 
++    # The payload's resource limits must not depend on the caller's, regardless of whether .nspawn files are read
++    for settings in yes no override; do
++        assert_eq "$(ulimit -Sn 512; systemd-nspawn --register=no --directory="$root" --settings="$settings" --pipe bash -c 'ulimit -Sn')" "1024"
++        assert_eq "$(systemd-nspawn --register=no --directory="$root" --settings="$settings" --rlimit=NOFILE=77 --pipe bash -c 'ulimit -Sn')" "77"
++    done
++
+     # Handling of invalid arguments
+     opts=(
+         bind
+

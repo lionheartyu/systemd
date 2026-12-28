@@ -1,0 +1,571 @@
+From 89438ab635d1f5a112fca8cfdf01183badfdc3ae Mon Sep 17 00:00:00 2001
+From: Paul Meyer <paul@amutable.com>
+Date: Thu, 3 Dec 2026 10:24:18 +0100
+Subject: [PATCH] machined: fail a pending CreateMachine() if the machine is
+ terminated
+
+If TerminateMachine() runs while CreateMachine() still waits for the
+start job of the machine's scope, machine_stop() replaces that job with
+the stop job it enqueued. Once the stop job is done, match_job_removed()
+answers the pending call with success, for a machine that is being torn
+down. Fail the call when the stop job supersedes the start job, as is
+already done for io.systemd.Machine.Register().
+
+[v255 backport note: this version has no varlink io.systemd.Machine.Register()
+ call yet, so only the D-Bus CreateMachine() reply is failed when the stop job
+ supersedes the pending start job. The error object is defined locally in
+ machine_stop() as the varlink reply helper was introduced by a later commit.]
+
+---
+
+diff --git a/src/machine/machine-dbus.c b/src/machine/machine-dbus.c
+index 4620f32d..5c2c529f 100644
+--- a/src/machine/machine-dbus.c
++++ b/src/machine/machine-dbus.c
+@@ -1373,7 +1373,7 @@ int machine_send_signal(Machine *m, bool new_machine) {
+                         "so", m->name, p);
+ }
+ 
+-int machine_send_create_reply(Machine *m, sd_bus_error *error) {
++int machine_send_create_reply(Machine *m, const sd_bus_error *error) {
+         _cleanup_(sd_bus_message_unrefp) sd_bus_message *c = NULL;
+         _cleanup_free_ char *p = NULL;
+ 
+diff --git a/src/machine/machine-dbus.h b/src/machine/machine-dbus.h
+index a0133451..7959fc3b 100644
+--- a/src/machine/machine-dbus.h
++++ b/src/machine/machine-dbus.h
+@@ -29,4 +29,4 @@ int bus_machine_method_open_root_directory(sd_bus_message *message, void *userda
+ int bus_machine_method_get_uid_shift(sd_bus_message *message, void *userdata, sd_bus_error *error);
+ 
+ int machine_send_signal(Machine *m, bool new_machine);
+-int machine_send_create_reply(Machine *m, sd_bus_error *error);
++int machine_send_create_reply(Machine *m, const sd_bus_error *error);
+diff --git a/src/machine/machine.c b/src/machine/machine.c
+index 44ff5c19..ae004cc6 100644
+--- a/src/machine/machine.c
++++ b/src/machine/machine.c
+@@ -7,6 +7,7 @@
+ #include "sd-messages.h"
+ 
+ #include "alloc-util.h"
++#include "bus-common-errors.h"
+ #include "bus-error.h"
+ #include "bus-locator.h"
+ #include "bus-unit-util.h"
+@@ -492,6 +493,8 @@ int machine_stop(Machine *m) {
+                 return -EOPNOTSUPP;
+ 
+         if (m->unit) {
++                const sd_bus_error superseded =
++                        SD_BUS_ERROR_MAKE_CONST(BUS_ERROR_JOB_FAILED, "Machine was terminated before its unit started");
+                 _cleanup_(sd_bus_error_free) sd_bus_error error = SD_BUS_ERROR_NULL;
+                 char *job = NULL;
+ 
+@@ -499,6 +502,10 @@ int machine_stop(Machine *m) {
+                 if (r < 0)
+                         return log_error_errno(r, "Failed to stop machine scope: %s", bus_error_message(&error, r));
+ 
++                /* The stop job supersedes the start job if that is still pending. Fail a CreateMachine() call
++                 * waiting for the latter, or it would be answered with success once the stop job is done. */
++                (void) machine_send_create_reply(m, &superseded);
++
+                 free_and_replace(m->scope_job, job);
+         }
+ 
+
+From 5c1ce80b40f2eaa08838ef1d5eb7a6d31e436c63 Mon Sep 17 00:00:00 2001
+From: Lennart Poettering <lennart@poettering.net>
+Date: Thu, 26 Nov 2026 12:13:36 +0100
+Subject: [PATCH] sysext: don't let other layers inject files into the metadata
+ directory
+
+The .systemd-sysext/ (or .systemd-confext/) metadata directory in the
+merged hierarchy is synthesized by us, in the top-most lower layer. But
+overlayfs merges directories of the same name across layers, hence any
+other layer (an extension, a mutable directory or the host hierarchy)
+that carries such a directory too could make files show up in it that
+we did not place there. Since its contents are used to make decisions
+(e.g. the "dev" and "backing" files), let's prevent that:
+
+1. Our metadata directory is now created before the overlayfs is
+   mounted, and marked opaque, so that the same directory in any lower
+   layer (i.e. the extensions and the host hierarchy) is hidden. This
+   way a stale copy of the directory in an unpacked tree doesn't break
+   merging.
+
+2. Extensions that carry such a directory are skipped individually
+   (like extensions with other forbidden content), since they are bogus.
+   This is done before anything is unmerged, so that a single bad
+   extension doesn't leave the host without any extensions merged on
+   refresh.
+
+3. A writable upper directory sits above our metadata layer, hence we
+   cannot hide its contents. If it contains such a directory, merging is
+   refused, before anything is set up for the overlayfs.
+
+[v255 backport note: this version has no writable upper directory (--mutable)
+ yet, so only the metadata directory isolation of the lower layers is ported:
+ our metadata directory is created before the overlayfs is mounted and marked
+ opaque, and extensions carrying such a directory are skipped. access_nofollow()
+ is mapped to laccess() and mac_selinux_fix_full() has no label_context
+ parameter here. The regression test is appended to the monolithic
+ test/units/testsuite-50.sh instead of TEST-50-DISSECT.sysext.sh.]
+
+---
+
+diff --git a/src/sysext/sysext.c b/src/sysext/sysext.c
+index 8dc515e4..2373a791 100644
+--- a/src/sysext/sysext.c
++++ b/src/sysext/sysext.c
+@@ -21,6 +21,7 @@
+ #include "discover-image.h"
+ #include "dissect-image.h"
+ #include "env-util.h"
++#include "errno-util.h"
+ #include "escape.h"
+ #include "extension-util.h"
+ #include "fd-util.h"
+@@ -41,12 +42,14 @@
+ #include "parse-util.h"
+ #include "pretty-print.h"
+ #include "process-util.h"
++#include "selinux-util.h"
+ #include "sort-util.h"
+ #include "terminal-util.h"
+ #include "user-util.h"
+ #include "varlink.h"
+ #include "varlink-io.systemd.sysext.h"
+ #include "verbs.h"
++#include "xattr-util.h"
+ 
+ static char **arg_hierarchies = NULL; /* "/usr" + "/opt" by default for sysext and /etc by default for confext */
+ static char *arg_root = NULL;
+@@ -474,6 +477,43 @@ static int verb_status(int argc, char **argv, void *userdata) {
+         return ret;
+ }
+ 
++static int extension_has_meta_directory(
++                ImageClass image_class,
++                char **hierarchies,
++                const char *extension_root) {
++
++        int r;
++
++        assert(extension_root);
++
++        /* Checks if any of the hierarchies of the extension carries our metadata directory. Returns > 0 if
++         * so, in which case the extension shall be skipped. */
++
++        STRV_FOREACH(h, hierarchies) {
++                _cleanup_free_ char *resolved = NULL, *j = NULL;
++
++                r = chase(*h, extension_root, CHASE_PREFIX_ROOT, &resolved, /* ret_fd= */ NULL);
++                if (r == -ENOENT)
++                        continue;
++                if (r < 0)
++                        return log_error_errno(r, "Failed to resolve hierarchy '%s' in extension '%s': %m", *h, extension_root);
++
++                j = path_join(resolved, image_class_info[image_class].dot_directory_name);
++                if (!j)
++                        return log_oom();
++
++                r = laccess(j, F_OK);
++                if (r == -ENOENT)
++                        continue;
++                if (r < 0)
++                        return log_error_errno(r, "Failed to check if '%s' exists: %m", j);
++
++                return true;
++        }
++
++        return false;
++}
++
+ static int mount_overlayfs(
+                 ImageClass image_class,
+                 int noexec,
+@@ -554,7 +594,37 @@ static int merge_hierarchy(
+         /* Let's generate a metadata file that lists all extensions we took into account for this
+          * hierarchy. We include this in the final fs, to make things nicely discoverable and
+          * recognizable. */
+-        f = path_join(meta_path, image_class_info[image_class].dot_directory_name, image_class_info[image_class].short_identifier_plural);
++        _cleanup_free_ char *dot_dir = path_join(meta_path, image_class_info[image_class].dot_directory_name);
++        if (!dot_dir)
++                return log_oom();
++
++        /* Create our metadata directory in the synthetic layer before the overlayfs is mounted, and mark
++         * it opaque, so that overlayfs does not merge it with directories of the same name in the layers
++         * below (i.e. the extensions and the host hierarchy). This way a stale copy of the directory in an
++         * extension or in an unpacked host tree cannot make files show up in it that we did not place
++         * there ourselves. */
++        r = mkdir_p(dot_dir, 0755);
++        if (r < 0)
++                return log_error_errno(r, "Failed to create directory '%s': %m", dot_dir);
++
++        _cleanup_close_ int dot_fd = open(dot_dir, O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
++        if (dot_fd < 0)
++                return log_error_errno(errno, "Failed to open directory '%s': %m", dot_dir);
++
++        r = mac_selinux_fix_full(dot_fd, /* inode_path= */ NULL, hierarchy, /* flags= */ 0);
++        if (r < 0)
++                return log_error_errno(r, "Failed to fix SELinux label for '%s': %m", dot_dir);
++
++        r = xsetxattr(dot_fd, /* path= */ NULL, "trusted.overlay.opaque", "y", SIZE_MAX, /* flags= */ 0);
++        if (ERRNO_IS_NEG_PRIVILEGE(r) || ERRNO_IS_NEG_NOT_SUPPORTED(r))
++                /* Setting trusted.* xattrs requires privileges in the initial user namespace. Extensions
++                 * carrying a metadata directory are refused anyway, hence this only means that the
++                 * contents of a stale metadata directory in the host hierarchy might show through. */
++                log_debug_errno(r, "Failed to mark '%s' as opaque, ignoring: %m", dot_dir);
++        else if (r < 0)
++                return log_error_errno(r, "Failed to mark '%s' as opaque: %m", dot_dir);
++
++        f = path_join(dot_dir, image_class_info[image_class].short_identifier_plural);
+         if (!f)
+                 return log_oom();
+ 
+@@ -562,7 +632,7 @@ static int merge_hierarchy(
+         if (!buf)
+                 return log_oom();
+ 
+-        r = write_string_file(f, buf, WRITE_STRING_FILE_CREATE|WRITE_STRING_FILE_MKDIR_0755);
++        r = write_string_file(f, buf, WRITE_STRING_FILE_CREATE);
+         if (r < 0)
+                 return log_error_errno(r, "Failed to write extension meta file '%s': %m", f);
+ 
+@@ -849,6 +919,19 @@ static int merge_subprocess(
+                         }
+                 }
+ 
++                /* Only our own meta layer may carry the metadata directory. Its contents would be hidden
++                 * by our own (opaque) one anyway, but an extension shipping it is bogus, hence skip it,
++                 * even in force mode. */
++                r = extension_has_meta_directory(image_class, hierarchies, p);
++                if (r < 0)
++                        return r;
++                if (r > 0) {
++                        log_warning("Extension '%s' contains '%s', ignoring.",
++                                    img->name, image_class_info[image_class].dot_directory_name);
++                        n_ignored++;
++                        continue;
++                }
++
+                 /* Nice! This one is an extension we want. */
+                 r = strv_extend(&extensions, img->name);
+                 if (r < 0)
+diff --git a/test/units/testsuite-50.sh b/test/units/testsuite-50.sh
+index 28218ab6..04bc914a 100755
+--- a/test/units/testsuite-50.sh
++++ b/test/units/testsuite-50.sh
+@@ -491,6 +491,16 @@ test ! -e /usr/lib/systemd/system/some_file
+ test ! -e /usr/lib/systemd/system/other_file
+ systemd-sysext unmerge
+ rm -rf /run/extensions/app-reject
++
++# Check that extensions carrying our metadata directory are ignored, and that files in it do not show up
++mkdir -p /run/extensions/app-meta-dir/usr/lib/extension-release.d /run/extensions/app-meta-dir/usr/.systemd-sysext
++echo "ID=_any" >/run/extensions/app-meta-dir/usr/lib/extension-release.d/extension-release.app-meta-dir
++touch /run/extensions/app-meta-dir/usr/.systemd-sysext/bogus
++systemd-sysext merge
++test ! -e /usr/.systemd-sysext/bogus
++grep -q -F "MARKER=1" /usr/lib/systemd/system/some_file
++systemd-sysext unmerge
++rm -rf /run/extensions/app-meta-dir
+ rm /var/lib/extensions/app-nodistro.raw
+ 
+ mkdir -p /run/machines /run/portables /run/extensions
+
+From fa6e7d7efc8fae8d60634188889d1f39758ce10f Mon Sep 17 00:00:00 2001
+From: Daan De Meyer <daan.j.demeyer@gmail.com>
+Date: Wed, 18 Nov 2026 13:32:44 +0100
+Subject: [PATCH] veritysetup-generator: require signatures per image policy
+
+systemd-gpt-auto-generator requires a validated root hash signature for
+/usr/ if systemd.image_policy= allows "signed" but not "verity" for it.
+It does the same for the root partition with root=dissect.
+systemd-veritysetup-generator ignores the policy. Its unit for usrhash=
+takes precedence over the unit from systemd-gpt-auto-generator, so with
+usrhash= a policy of usr=signed activates /usr/ without a validated
+signature. For roothash=, systemd-gpt-auto-generator turns root
+discovery off, so nothing enforces root=signed either.
+
+Let's read systemd.image_policy= in systemd-veritysetup-generator too,
+and pass root-hash-signature-required=yes for roothash= and usrhash= in
+the same case. We add it after the options from the kernel command line,
+so that they can't turn it off. A system that trusts the hash on the
+kernel command line without a signature can say so with
+usr=verity+signed.
+
+We parse the policy the same way as systemd-gpt-auto-generator, so that
+we apply the same policy as systemd-gpt-auto-generator. We ignore
+rd.systemd.image_policy=. At an invalid policy we stop parsing and keep
+the last valid policy. We still write the units after an invalid
+policy.
+
+[v255 backport note: image_policy_requires_signature() does not exist here yet,
+ so the same check is open-coded in the generator. The veritysetup
+ root-hash-signature-required= option that the generator now emits is
+ implemented in src/veritysetup/veritysetup.c as well, as this version only
+ knows root-hash-signature=. The generator does not prepend
+ root-hash-signature=auto (that is a separate later commit). test/
+ test-veritysetup-generator.sh and the NEWS entry do not exist here, so they
+ are omitted.]
+
+---
+
+diff --git a/man/systemd-veritysetup-generator.xml b/man/systemd-veritysetup-generator.xml
+index b1efed5f..51c40d37 100644
+--- a/man/systemd-veritysetup-generator.xml
++++ b/man/systemd-veritysetup-generator.xml
+@@ -103,7 +103,8 @@
+         <option>check-at-most-once</option>, <option>panic-on-corruption</option>,
+         <option>hash=<replaceable>HASH</replaceable></option>, <option>fec-device=<replaceable>PATH</replaceable></option>,
+         <option>fec-offset=<replaceable>BYTES</replaceable></option>, <option>fec-roots=<replaceable>NUM</replaceable></option> and
+-        <option>root-hash-signature=<replaceable>PATH</replaceable>|base64:<replaceable>HEX</replaceable></option>. See
++        <option>root-hash-signature=<replaceable>PATH</replaceable>|base64:<replaceable>HEX</replaceable></option> and
++        <option>root-hash-signature-required=<replaceable>BOOLEAN</replaceable></option>. See
+         <citerefentry project='die-net'><refentrytitle>veritysetup</refentrytitle><manvolnum>8</manvolnum></citerefentry> for more
+         details.</para>
+ 
+@@ -121,6 +122,23 @@
+ 
+         <xi:include href="version-info.xml" xpointer="v250"/></listitem>
+       </varlistentry>
++      <varlistentry>
++        <term><varname>systemd.image_policy=</varname></term>
++
++        <listitem><para>Takes an image dissection policy string as argument (as per
++        <citerefentry><refentrytitle>systemd.image-policy</refentrytitle><manvolnum>7</manvolnum></citerefentry>).
++        If the policy for the root or <filename>/usr/</filename> partition allows <option>signed</option>
++        but not <option>verity</option>, the unit for <varname>roothash=</varname> or
++        <varname>usrhash=</varname> uses the <option>root-hash-signature-required=yes</option> option (see
++        <citerefentry><refentrytitle>veritytab</refentrytitle><manvolnum>5</manvolnum></citerefentry>).
++        systemd-veritysetup then only activates the device if the kernel validates its root hash signature.
++        Options in <varname>systemd.verity_root_options=</varname> and
++        <varname>systemd.verity_usr_options=</varname> can't turn this requirement off. If the generator
++        can't parse a <varname>systemd.image_policy=</varname> value, it ignores this value and all later
++        values.</para>
++
++        <xi:include href="version-info.xml" xpointer="v255"/></listitem>
++      </varlistentry>
+     </variablelist>
+   </refsect1>
+ 
+diff --git a/man/veritytab.xml b/man/veritytab.xml
+index bc9aa58f..528b5c95 100644
+--- a/man/veritytab.xml
++++ b/man/veritytab.xml
+@@ -221,6 +221,17 @@ This is based on crypttab(5).
+         <xi:include href="version-info.xml" xpointer="v248"/></listitem>
+       </varlistentry>
+ 
++      <varlistentry>
++        <term><option>root-hash-signature-required=<replaceable>BOOLEAN</replaceable></option></term>
++
++        <listitem><para>If true, the verity device is only activated with a validated root hash signature,
++        i.e. <option>root-hash-signature=</option> must be specified as well. systemd-veritysetup-generator adds
++        this option after the options from the kernel command line if the image policy requires a signature for
++        the partition, so that they can't turn the requirement off.</para>
++
++        <xi:include href="version-info.xml" xpointer="v255"/></listitem>
++      </varlistentry>
++
+       <varlistentry>
+         <term><option>_netdev</option></term>
+ 
+diff --git a/src/veritysetup/veritysetup-generator.c b/src/veritysetup/veritysetup-generator.c
+index d55d4aab..914fe4ed 100644
+--- a/src/veritysetup/veritysetup-generator.c
++++ b/src/veritysetup/veritysetup-generator.c
+@@ -13,6 +13,7 @@
+ #include "generator.h"
+ #include "hexdecoct.h"
+ #include "id128-util.h"
++#include "image-policy.h"
+ #include "main-func.h"
+ #include "mkdir.h"
+ #include "parse-util.h"
+@@ -37,6 +38,7 @@ static char *arg_usr_hash = NULL;
+ static char *arg_usr_data_what = NULL;
+ static char *arg_usr_hash_what = NULL;
+ static char *arg_usr_options = NULL;
++static ImagePolicy *arg_image_policy = NULL;
+ 
+ STATIC_DESTRUCTOR_REGISTER(arg_root_hash, freep);
+ STATIC_DESTRUCTOR_REGISTER(arg_root_data_what, freep);
+@@ -46,16 +48,27 @@ STATIC_DESTRUCTOR_REGISTER(arg_usr_hash, freep);
+ STATIC_DESTRUCTOR_REGISTER(arg_usr_data_what, freep);
+ STATIC_DESTRUCTOR_REGISTER(arg_usr_hash_what, freep);
+ STATIC_DESTRUCTOR_REGISTER(arg_usr_options, freep);
++STATIC_DESTRUCTOR_REGISTER(arg_image_policy, image_policy_freep);
++
++static bool requires_signature(PartitionDesignator designator) {
++        PartitionPolicyFlags flags;
++
++        /* A partition with Verity but without a validated root hash signature only satisfies a policy that
++         * allows "verity". */
++        flags = image_policy_get_exhaustively(arg_image_policy ?: &image_policy_host, designator);
++        return flags >= 0 && FLAGS_SET(flags, PARTITION_POLICY_SIGNED) && !FLAGS_SET(flags, PARTITION_POLICY_VERITY);
++}
+ 
+ static int create_special_device(
+                 const char *name,
+                 const char *service,
++                PartitionDesignator designator,
+                 const char *roothash,
+                 const char *data_what,
+                 const char *hash_what,
+                 const char *options) {
+ 
+-        _cleanup_free_ char *u = NULL, *v = NULL, *d = NULL, *e = NULL;
++        _cleanup_free_ char *u = NULL, *v = NULL, *d = NULL, *e = NULL, *o = NULL;
+         _cleanup_fclose_ FILE *f = NULL;
+         int r;
+ 
+@@ -79,7 +92,20 @@ static int create_special_device(
+         if (!roothash || !data_what || !hash_what)
+                 return -EINVAL;
+ 
+-        log_debug("Using %s verity data device %s, hash device %s, options %s, and hash %s.", name, data_what, hash_what, options, roothash);
++        o = strdup(strempty(options));
++        if (!o)
++                return log_oom();
++
++        /* We add root-hash-signature-required=yes after the options from the kernel command line, so that
++         * they can't turn off a signature that the image policy requires. If the options end in a
++         * backslash, systemd-veritysetup reads the next comma as part of the last option. We put two
++         * commas before root-hash-signature-required=yes, so that a trailing backslash only escapes the
++         * first comma. systemd-veritysetup skips the empty option between the two commas. */
++        if (requires_signature(designator) &&
++            !strextend(&o, isempty(o) ? "" : ",,", "root-hash-signature-required=yes"))
++                return log_oom();
++
++        log_debug("Using %s verity data device %s, hash device %s, options %s, and hash %s.", name, data_what, hash_what, o, roothash);
+ 
+         u = fstab_node_to_udev_node(data_what);
+         if (!u)
+@@ -110,7 +136,7 @@ static int create_special_device(
+                 d, e,
+                 d, e);
+ 
+-        r = generator_write_veritysetup_service_section(f, name, u, v, roothash, options);
++        r = generator_write_veritysetup_service_section(f, name, u, v, roothash, o);
+         if (r < 0)
+                 return r;
+ 
+@@ -126,11 +152,11 @@ static int create_special_device(
+ }
+ 
+ static int create_root_device(void) {
+-        return create_special_device("root", SYSTEMD_VERITYSETUP_SERVICE_ROOT, arg_root_hash, arg_root_data_what, arg_root_hash_what, arg_root_options);
++        return create_special_device("root", SYSTEMD_VERITYSETUP_SERVICE_ROOT, PARTITION_ROOT, arg_root_hash, arg_root_data_what, arg_root_hash_what, arg_root_options);
+ }
+ 
+ static int create_usr_device(void) {
+-        return create_special_device("usr", SYSTEMD_VERITYSETUP_SERVICE_USR, arg_usr_hash, arg_usr_data_what, arg_usr_hash_what, arg_usr_options);
++        return create_special_device("usr", SYSTEMD_VERITYSETUP_SERVICE_USR, PARTITION_USR, arg_usr_hash, arg_usr_data_what, arg_usr_hash_what, arg_usr_options);
+ }
+ 
+ static int parse_proc_cmdline_item(const char *key, const char *value, void *data) {
+@@ -494,6 +520,50 @@ static int add_veritytab_devices(void) {
+         return 0;
+ }
+ 
++static int parse_image_policy_item(const char *key, const char *value, void *data) {
++        bool *invalid = ASSERT_PTR(data);
++        int r;
++
++        assert(key);
++
++        if (!proc_cmdline_key_streq(key, "systemd.image_policy"))
++                return 0;
++
++        if (proc_cmdline_value_missing(key, value))
++                return 0;
++
++        /* systemd-gpt-auto-generator stops parsing the kernel command line at an invalid policy. We
++         * ignore the policies after an invalid policy, so that we apply the same policy as
++         * systemd-gpt-auto-generator. */
++        if (*invalid)
++                return 0;
++
++        _cleanup_(image_policy_freep) ImagePolicy *policy = NULL;
++        r = image_policy_from_string(value, &policy);
++        if (r == -ENOMEM)
++                return r;
++        if (r < 0) {
++                log_warning_errno(r, "Failed to parse image policy '%s', ignoring it and all later image policies: %m", value);
++                *invalid = true;
++                return 0;
++        }
++
++        return free_and_replace_full(arg_image_policy, policy, image_policy_free);
++}
++
++static int acquire_image_policy(void) {
++        bool invalid = false;
++        int r;
++
++        /* systemd-gpt-auto-generator ignores rd.systemd.image_policy=. We don't pass
++         * PROC_CMDLINE_STRIP_RD_PREFIX, so we ignore rd.systemd.image_policy= too. */
++        r = proc_cmdline_parse(parse_image_policy_item, &invalid, /* flags= */ 0);
++        if (r < 0)
++                return log_error_errno(r, "Failed to parse systemd.image_policy= kernel command line switch: %m");
++
++        return 0;
++}
++
+ static int run(const char *dest, const char *dest_early, const char *dest_late) {
+         int r;
+ 
+@@ -508,6 +578,10 @@ static int run(const char *dest, const char *dest_early, const char *dest_late)
+         if (!arg_enabled)
+                 return 0;
+ 
++        r = acquire_image_policy();
++        if (r < 0)
++                return r;
++
+         r = add_veritytab_devices();
+         if (r < 0)
+                 return r;
+diff --git a/src/veritysetup/veritysetup.c b/src/veritysetup/veritysetup.c
+index d73c2d39..a44d3d7c 100644
+--- a/src/veritysetup/veritysetup.c
++++ b/src/veritysetup/veritysetup.c
+@@ -33,6 +33,7 @@ static char *arg_fec_what = NULL;
+ static uint64_t arg_fec_offset = 0;
+ static uint64_t arg_fec_roots = 2;
+ static char *arg_root_hash_signature = NULL;
++static bool arg_root_hash_signature_required = false;
+ 
+ STATIC_DESTRUCTOR_REGISTER(arg_hash, freep);
+ STATIC_DESTRUCTOR_REGISTER(arg_salt, freep);
+@@ -267,6 +268,13 @@ static int parse_options(const char *options) {
+                         if (r < 0)
+                                 return r;
+ 
++                } else if ((val = startswith(word, "root-hash-signature-required="))) {
++                        r = parse_boolean(val);
++                        if (r < 0)
++                                return log_error_errno(r, "Failed to parse boolean '%s': %m", word);
++
++                        arg_root_hash_signature_required = r;
++
+                 } else
+                         log_warning("Encountered unknown option '%s', ignoring.", word);
+         }
+@@ -371,6 +379,13 @@ static int run(int argc, char *argv[]) {
+                 if (r < 0)
+                         return log_error_errno(r, "Failed to configure data device: %m");
+ 
++                /* If an image policy requires a validated root hash signature, only activate the device
++                 * with a signature. systemd-veritysetup-generator appends this option after the options
++                 * from the kernel command line, so that they can't turn it off. */
++                if (arg_root_hash_signature_required && !arg_root_hash_signature)
++                        return log_error_errno(SYNTHETIC_ERRNO(ENOKEY),
++                                               "Root hash signature required, but none specified.");
++
+                 if (arg_root_hash_signature) {
+ #if HAVE_CRYPT_ACTIVATE_BY_SIGNED_KEY
+                         _cleanup_free_ char *hash_sig = NULL;
