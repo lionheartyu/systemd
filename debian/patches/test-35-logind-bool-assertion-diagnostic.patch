@@ -1,0 +1,10 @@
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -76,0 +77,5 @@ static void check_bool(sd_bus *bus, cons
++        if (!!value != expected)
++                log_error("%s %s.%s: expected <%s>, got <%s>",
++                          object->path, object->interface, property,
++                          expected ? "true" : "false",
++                          value ? "true" : "false");

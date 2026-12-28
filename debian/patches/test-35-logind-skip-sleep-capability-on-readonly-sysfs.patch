@@ -1,0 +1,13 @@
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -114,0 +115,5 @@ static void check_capability(sd_bus *bus
++        if (r == -EROFS && STR_IN_SET(method,
++                                      "CanSuspend", "CanHibernate", "CanHybridSleep", "CanSuspendThenHibernate")) {
++                log_notice("Skipping %s result check because /sys/power is read-only", method);
++                return;
++        }
+@@ -923 +928 @@ static void test_schedule(void) {
+-        /* functional-coverage: F088 full F089 full F090 full F091 full F092 full F093 full F094 full F104 full */
++        /* functional-coverage: F088 full F089 full F090 full F091 partial F092 partial F093 partial F094 partial F104 full */

@@ -1,0 +1,118 @@
+Description: Cover loginctl session, user, and seat status commands
+
+Check command output against the sessions and users created by the integration
+test, including lock and unlock commands.
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -293,6 +343,72 @@ static void run_loginctl(const char *arg
+         assert_se(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+ }
+ 
++static char* capture_loginctl(const char *arg1, const char *arg2, const char *arg3) {
++        _cleanup_free_ char *output = NULL;
++        int fds[2], status;
++        FILE *stream;
++        pid_t child;
++
++        assert_se(pipe2(fds, O_CLOEXEC) >= 0);
++        child = fork();
++        assert_se(child >= 0);
++        if (child == 0) {
++                safe_close(fds[0]);
++                if (dup2(fds[1], STDOUT_FILENO) < 0)
++                        _exit(EXIT_FAILURE);
++                safe_close(fds[1]);
++                execlp("loginctl", "loginctl", arg1, arg2, arg3, (char*) NULL);
++                _exit(EXIT_FAILURE);
++        }
++        safe_close(fds[1]);
++        assert_se(stream = fdopen(fds[0], "r"));
++        assert_se(read_full_stream(stream, &output, NULL) >= 0);
++        assert_se(fclose(stream) == 0);
++        assert_se(waitpid(child, &status, 0) == child);
++        assert_se(WIFEXITED(status) && WEXITSTATUS(status) == 0);
++        return TAKE_PTR(output);
++}
++
++static void check_session_cli(const TestSession *s, const struct passwd *pw) {
++        _cleanup_free_ char *output = NULL, *expected = NULL;
++
++        output = capture_loginctl("list-sessions", "--no-legend", NULL);
++        check_contains(output, s->id);
++        assert_se(asprintf(&expected, UID_FMT, pw->pw_uid) >= 0);
++        check_contains(output, expected);
++
++        free(output);
++        output = capture_loginctl("session-status", s->id, NULL);
++        assert_se(asprintf(&expected, "Leader: "PID_FMT, s->leader) >= 0);
++        check_contains(output, expected);
++        assert_se(asprintf(&expected, "Unit: session-%s.scope", s->id) >= 0);
++        check_contains(output, expected);
++
++        free(output);
++        output = capture_loginctl("--all", "show-session", s->id);
++        assert_se(asprintf(&expected, "Id=%s", s->id) >= 0);
++        check_contains(output, expected);
++        check_contains(output, "TTY=\n");
++        check_contains(output, "State=active");
++}
++
++static void check_user_cli(const struct passwd *pw, TestSession sessions[static 2]) {
++        _cleanup_free_ char *output = NULL, *expected = NULL;
++
++        output = capture_loginctl("show-user", pw->pw_name, NULL);
++        assert_se(asprintf(&expected, "UID="UID_FMT, pw->pw_uid) >= 0);
++        check_contains(output, expected);
++        check_contains(output, "State=active");
++        check_contains(output, "Linger=no");
++        check_contains(output, sessions[0].id);
++        check_contains(output, sessions[1].id);
++
++        free(output);
++        output = capture_loginctl("user-status", pw->pw_name, NULL);
++        assert_se(asprintf(&expected, "user@"UID_FMT".service", pw->pw_uid) >= 0);
++        check_contains(output, expected);
++}
++
+ static void check_lock_signals(sd_bus *bus, TestSession sessions[static 2]) {
+         BusLocator object = session_locator(sessions);
+ 
+@@ -914,8 +1213,18 @@ static void test_seats(uid_t uid) {
+                         }
+         assert_se(found == 3);
+ 
++        char *cli = capture_loginctl("show-seat", "seat0", NULL);
++        check_contains(cli, "Id=seat0");
++        check_contains(cli, "CanTTY=yes");
++        check_contains(cli, sessions[0].id);
++        free(cli);
++
+         assert_se(bus_call_method(bus, bus_login_mgr, "ActivateSession", NULL, NULL, "s", sessions[0].id) >= 0);
+         wait_active(bus, sessions, sessions + 1);
++        cli = capture_loginctl("seat-status", "seat0", NULL);
++        check_contains(cli, sessions[0].id);
++        check_contains(cli, "tty3");
++        free(cli);
+         assert_se(bus_call_method(bus, bus_login_mgr, "ActivateSessionOnSeat", NULL, NULL, "ss", sessions[1].id, "seat0") >= 0);
+         wait_active(bus, sessions + 1, sessions);
+         BusLocator object = session_locator(sessions);
+@@ -929,6 +1238,8 @@ static void test_seats(uid_t uid) {
+         wait_active(bus, sessions + 1, sessions);
+         assert_se(bus_call_method(bus, &seat, "SwitchToPrevious", NULL, NULL, NULL) >= 0);
+         wait_active(bus, sessions, sessions + 1);
++        run_loginctl("activate", sessions[0].id, NULL);
++        wait_active(bus, sessions, sessions + 1);
+         expect_error(bus, &seat, "SwitchTo", SD_BUS_ERROR_INVALID_ARGS, "u", 0U);
+         check_controller(bus, sessions);
+ 
+@@ -973,6 +1284,8 @@ static void test_sessions(uid_t uid) {
+         assert_se(!streq(sessions[0].path, sessions[1].path));
+         assert_se(get_u64(bus, bus_login_mgr, "NCurrentSessions") == baseline + 2);
+         check_user(bus, pw, sessions);
++        check_session_cli(sessions, pw);
++        check_user_cli(pw, sessions);
+         check_lock_signals(bus, sessions);
+         check_hints(bus, sessions, uid);
+ 

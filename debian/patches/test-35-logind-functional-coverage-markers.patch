@@ -1,0 +1,211 @@
+Description: Annotate TEST-35 assertions with functional coverage IDs
+Forwarded: no
+
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -305,0 +306,2 @@ static void check_session_properties(sd_
++        /* functional-coverage: F116 full F117 full F124 full F125 full F126 full F127 full F128 full F129 full F132 full */
++        /* functional-coverage: F118 full */
+@@ -307,0 +310,1 @@ static void check_session_properties(sd_
++        /* functional-coverage: F116 full F117 full F124 full F125 full F126 full F127 full F128 full F129 full F132 full */
+@@ -318,0 +322,1 @@ static void check_session_properties(sd_
++        /* functional-coverage: F123 full F133 full F134 full F138 full */
+@@ -325,0 +330,1 @@ static void check_session_properties(sd_
++        /* functional-coverage: F048 full F049 full F050 full F051 full */
+@@ -349,0 +355,3 @@ static void check_session_properties(sd_
++        /* functional-coverage: F117 partial F118 partial F119 partial F120 partial F123 partial F124 partial F125 partial F126 partial */
++        /* functional-coverage: F127 partial F128 partial F129 partial F130 partial F132 partial F133 partial F134 partial F136 partial */
++        /* functional-coverage: F138 partial */
+@@ -360,0 +369,1 @@ static void check_user(sd_bus *bus, cons
++        /* functional-coverage: F159 full F160 full F161 full F162 full F163 full F164 full F165 full F166 full F167 full F171 full */
+@@ -396,0 +406,2 @@ static void check_user(sd_bus *bus, cons
++        /* functional-coverage: F159 partial F160 partial F161 partial F162 partial F163 partial F164 partial F165 partial F166 partial */
++        /* functional-coverage: F167 partial F168 partial F169 partial F170 partial F171 partial */
+@@ -403,0 +415,1 @@ static void check_manager_lists(sd_bus *
++        /* functional-coverage: F053 full */
+@@ -421,0 +434,1 @@ static void check_manager_lists(sd_bus *
++        /* functional-coverage: F054 full */
+@@ -432,0 +446,1 @@ static void check_manager_lists(sd_bus *
++        /* functional-coverage: F055 full */
+@@ -546,0 +561,1 @@ static void check_lock_signals(sd_bus *b
++        /* functional-coverage: F141 full */
+@@ -548,0 +564,1 @@ static void check_lock_signals(sd_bus *b
++        /* functional-coverage: F142 full */
+@@ -554,0 +571,1 @@ static void check_lock_signals(sd_bus *b
++        /* functional-coverage: F062 full F063 full F064 full F065 full F157 full F158 full F227 full F228 full */
+@@ -558,0 +576,2 @@ static void check_lock_signals(sd_bus *b
++        /* functional-coverage: F225 full */
++        /* functional-coverage: F226 full */
+@@ -586,0 +606,1 @@ static void check_hints(sd_bus *bus, Tes
++                /* functional-coverage: F135 full F136 full F137 full F138 full F143 full F144 full */
+@@ -593,0 +614,1 @@ static void check_hints(sd_bus *bus, Tes
++                /* functional-coverage: F255 full */
+@@ -596,0 +618,1 @@ static void check_hints(sd_bus *bus, Tes
++                /* functional-coverage: F256 full */
+@@ -600,0 +623,2 @@ static void check_hints(sd_bus *bus, Tes
++        /* functional-coverage: F012 full F013 full F014 full */
++        /* functional-coverage: F168 full F169 full F170 full */
+@@ -660,0 +685,1 @@ static void test_lookup_errors(sd_bus *b
++        /* functional-coverage: F244 full F245 full F246 full */
+@@ -692,0 +718,1 @@ static void wait_inhibitor_count(sd_bus
++        /* functional-coverage: F257 full */
+@@ -701,0 +728,1 @@ static void check_inhibitor(sd_bus *bus,
++        /* functional-coverage: F056 full F097 full */
+@@ -725,0 +753,1 @@ static void test_inhibitors(void) {
++        /* functional-coverage: F015 full F042 full F043 full F056 full F270 full */
+@@ -740,0 +769,1 @@ static void test_inhibitors(void) {
++        /* functional-coverage: F016 full */
+@@ -771,0 +801,1 @@ static void test_inhibitors(void) {
++        /* functional-coverage: F217 full F284 full */
+@@ -848,0 +879,6 @@ static void check_manager_properties(sd_
++        /* functional-coverage: F001 partial F002 partial F003 partial F004 partial F005 partial F006 partial F007 partial F008 partial */
++        /* functional-coverage: F009 partial F010 partial F011 partial F012 partial F013 partial F014 partial F015 partial F016 partial */
++        /* functional-coverage: F017 partial F018 partial F019 partial F020 partial F021 partial F022 partial F023 partial F024 partial */
++        /* functional-coverage: F025 partial F026 partial F027 partial F028 partial F029 partial F030 partial F031 partial F032 partial */
++        /* functional-coverage: F033 partial F034 partial F035 partial F036 partial F037 partial F038 partial F039 partial F040 partial */
++        /* functional-coverage: F041 partial F042 partial F043 partial F044 partial F045 partial F046 partial F047 partial */
+@@ -869,0 +906,1 @@ static void test_schedule(void) {
++        /* functional-coverage: F088 full F089 full F090 full F091 full F092 full F093 full F094 full F104 full */
+@@ -876,0 +914,1 @@ static void test_schedule(void) {
++        /* functional-coverage: F001 full F002 full F106 full F278 partial F279 partial */
+@@ -886,0 +925,1 @@ static void test_schedule(void) {
++        /* functional-coverage: F035 full F095 full F276 full */
+@@ -900,0 +940,1 @@ static void test_schedule(void) {
++                /* functional-coverage: F096 full F277 full */
+@@ -917,0 +958,1 @@ static void test_schedule(void) {
++        /* functional-coverage: F007 full F098 full F099 full */
+@@ -924,0 +966,1 @@ static void test_schedule(void) {
++        /* functional-coverage: F008 full F100 full F101 full */
+@@ -933,0 +976,1 @@ static void test_schedule(void) {
++        /* functional-coverage: F009 full F102 full F103 full */
+@@ -959,0 +1003,1 @@ static void test_runtime(uid_t uid) {
++        /* functional-coverage: F285 full */
+@@ -1026,0 +1071,1 @@ static void test_remove_ipc(uid_t uid, b
++        /* functional-coverage: F069 full */
+@@ -1034,0 +1080,1 @@ static void test_remove_ipc(uid_t uid, b
++                /* functional-coverage: F216 full */
+@@ -1139,0 +1186,1 @@ static void test_power(uid_t uid, const
++        /* functional-coverage: F113 full F114 full F115 full */
+@@ -1142,0 +1190,1 @@ static void test_power(uid_t uid, const
++        /* functional-coverage: F033 full F034 full F268 full F269 full */
+@@ -1231,0 +1280,1 @@ static void test_power_authorization(uid
++        /* functional-coverage: F280 full F281 full F282 full */
+@@ -1268,0 +1318,1 @@ static void wait_active(sd_bus *bus, con
++        /* functional-coverage: F175 full */
+@@ -1281,0 +1332,1 @@ static void check_controller(sd_bus *bus
++        /* functional-coverage: F146 full F147 full F148 full F149 full F150 full F251 full F252 full F253 full F254 full */
+@@ -1303,0 +1355,1 @@ static void check_controller(sd_bus *bus
++        /* functional-coverage: F122 full F131 full */
+@@ -1406,0 +1459,1 @@ static void check_session_device(sd_bus
++        /* functional-coverage: F151 full F152 full F155 full F156 full */
+@@ -1416,0 +1470,1 @@ static void check_session_device(sd_bus
++        /* functional-coverage: F060 full */
+@@ -1480,0 +1535,1 @@ static void test_seats(uid_t uid, dev_t
++                /* functional-coverage: F119 full F121 full */
+@@ -1486,0 +1542,1 @@ static void test_seats(uid_t uid, dev_t
++                /* functional-coverage: F120 full */
+@@ -1491,0 +1548,1 @@ static void test_seats(uid_t uid, dev_t
++        /* functional-coverage: F180 full F181 full F182 full */
+@@ -1503,0 +1561,1 @@ static void test_seats(uid_t uid, dev_t
++        /* functional-coverage: F174 full F176 full F177 full */
+@@ -1512,0 +1571,2 @@ static void test_seats(uid_t uid, dev_t
++        /* functional-coverage: F179 full */
++        /* functional-coverage: F052 full */
+@@ -1522,0 +1583,2 @@ static void test_seats(uid_t uid, dev_t
++        /* functional-coverage: F174 partial F175 partial F176 partial F177 partial F178 partial F179 partial F180 partial F181 partial F182 partial */
++        /* functional-coverage: F240 full */
+@@ -1557,0 +1620,2 @@ static void test_seats(uid_t uid, dev_t
++        /* functional-coverage: F249 full */
++        /* functional-coverage: F243 full */
+@@ -1569,0 +1634,1 @@ static void test_seats(uid_t uid, dev_t
++        /* functional-coverage: F183 full */
+@@ -1598,0 +1664,1 @@ static void test_sessions(uid_t uid) {
++        /* functional-coverage: F247 full */
+@@ -1607,0 +1674,1 @@ static void test_sessions(uid_t uid) {
++                /* functional-coverage: F057 full F058 full F250 full */
+@@ -1614,0 +1682,1 @@ static void test_sessions(uid_t uid) {
++        /* functional-coverage: F107 full F109 full */
+@@ -1617,0 +1686,1 @@ static void test_sessions(uid_t uid) {
++        /* functional-coverage: F250 full */
+@@ -1619,0 +1689,1 @@ static void test_sessions(uid_t uid) {
++        /* functional-coverage: F045 full */
+@@ -1628,0 +1699,1 @@ static void test_sessions(uid_t uid) {
++        /* functional-coverage: F218 full F283 full */
+@@ -1634,0 +1706,1 @@ static void test_sessions(uid_t uid) {
++        /* functional-coverage: F145 full */
+@@ -1640,0 +1713,1 @@ static void test_sessions(uid_t uid) {
++        /* functional-coverage: F066 full F067 full */
+@@ -1663,0 +1737,1 @@ static void test_sessions(uid_t uid) {
++        /* functional-coverage: F059 full */
+Index: systemd/test/units/testsuite-35-coverage.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35-coverage.sh
++++ systemd/test/units/testsuite-35-coverage.sh
+@@ -80,0 +81,1 @@ testcase_extended_remove_ipc() {
++    # functional-coverage: F242 full
+@@ -84,0 +86,1 @@ testcase_extended_remove_ipc() {
++    # functional-coverage: F073 full
+@@ -144,0 +147,1 @@ EOF
++    # functional-coverage: F003 full F004 full F005 full F017 full F018 full F030 full F039 full F040 full F041 full F042 full F044 full F046 full F047 full
+@@ -163,0 +167,1 @@ StopIdleSessionUSec|t 11000000
++    # functional-coverage: F206 partial F207 partial F208 partial F209 partial F210 partial
+@@ -194,0 +199,1 @@ EOF
++    # functional-coverage: F214 full F215 full F219 full
+@@ -195,0 +201,5 @@ EOF
++    # functional-coverage: F234 full
++    # functional-coverage: F264 full
++    # functional-coverage: F235 full
++    # functional-coverage: F263 full F265 full
++    # functional-coverage: F071 full
+@@ -262,0 +273,2 @@ EOF
++    # functional-coverage: F010 full F105 full
++    # functional-coverage: F011 full
+@@ -289,0 +302,1 @@ testcase_extended_boot_loader_entries_un
++    # functional-coverage: F011 partial
+@@ -380,0 +394,1 @@ testcase_extended_empty_kill_exclude_use
++    # functional-coverage: F005 full
+@@ -477,0 +492,2 @@ EOF
++    # functional-coverage: F074 full F075 full F076 full F077 full F078 full F079 full F080 full F081 full
++    # functional-coverage: F082 full F083 full F084 full F085 full F086 full F087 full
+@@ -501,0 +518,1 @@ EOF
++        # functional-coverage: F193 full
+@@ -646,0 +664,1 @@ EOF
++        # functional-coverage: F072 full F241 full
+@@ -653,0 +672,2 @@ EOF
++    # functional-coverage: F019 full F020 full F021 full F022 full F023 full F024 full F025 full F026 full
++    # functional-coverage: F195 full F196 full F197 full F198 full F199 full F200 full F201 full F202 full
+@@ -671,0 +692,1 @@ EOF
++    # functional-coverage: F206 full F207 full F208 full F210 full
+@@ -674,0 +696,1 @@ EOF
++    # functional-coverage: F036 full
+@@ -691,0 +714,1 @@ EOF
++    # functional-coverage: F242 full
+Index: systemd/test/units/testsuite-35.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35.sh
++++ systemd/test/units/testsuite-35.sh
+@@ -37,0 +38,1 @@ EOF
++    # functional-coverage: F006 full F190 full
+@@ -133,0 +135,1 @@ testcase_suspend_on_lid() {
++    # functional-coverage: F027 full
+@@ -209,0 +212,1 @@ EOF
++    # functional-coverage: F037 full F203 full
+@@ -265,0 +269,1 @@ cleanup_session() (
++        # functional-coverage: F229 full
+@@ -388,0 +393,1 @@ testcase_sanity_check() {
++    # functional-coverage: F221 full
+@@ -389,0 +395,1 @@ testcase_sanity_check() {
++    # functional-coverage: F222 full
+@@ -390,0 +397,1 @@ testcase_sanity_check() {
++    # functional-coverage: F223 full
+@@ -530,0 +538,1 @@ EOF
++    # functional-coverage: F031 full F032 full
+@@ -580,0 +589,2 @@ testcase_list_users_sessions_seats() {
++    # functional-coverage: F238 full
++    # functional-coverage: F231 full
+@@ -589,0 +600,1 @@ testcase_list_users_sessions_seats() {
++    # functional-coverage: F229 full
+@@ -634,0 +646,1 @@ EOF
++    # functional-coverage: F220 full

@@ -1,0 +1,120 @@
+Description: Cover RemoveIPC behavior for terminated logind users
+
+Create shared memory as a test user, terminate its session, and verify removal
+according to the RemoveIPC setting.
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -3,11 +3,15 @@
+ /* Run only from TEST-35: these tests create and terminate real sessions in the test guest. */
+ 
+ #include <fcntl.h>
++#include <grp.h>
+ #include <linux/vt.h>
+ #include <pwd.h>
+ #include <signal.h>
++#include <stdio.h>
++#include <sys/ipc.h>
+ #include <sys/prctl.h>
+ #include <sys/ioctl.h>
++#include <sys/shm.h>
+ #include <sys/stat.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+@@ -650,6 +825,71 @@ static void test_runtime(uid_t uid) {
+         assert_se(rmdir(directory) >= 0);
+ }
+ 
++static int create_shm_as_user(const struct passwd *pw) {
++        int pipefd[2], shmid, status;
++        pid_t child;
++
++        assert_se(pipe2(pipefd, O_CLOEXEC) >= 0);
++        child = fork();
++        assert_se(child >= 0);
++        if (child == 0) {
++                safe_close(pipefd[0]);
++                if (setresgid(pw->pw_gid, pw->pw_gid, pw->pw_gid) < 0 ||
++                    setresuid(pw->pw_uid, pw->pw_uid, pw->pw_uid) < 0)
++                        _exit(EXIT_FAILURE);
++                shmid = shmget(IPC_PRIVATE, 4096, IPC_CREAT|0600);
++                if (shmid < 0 || write(pipefd[1], &shmid, sizeof(shmid)) != sizeof(shmid))
++                        _exit(EXIT_FAILURE);
++                _exit(EXIT_SUCCESS);
++        }
++        safe_close(pipefd[1]);
++        assert_se(read(pipefd[0], &shmid, sizeof(shmid)) == sizeof(shmid));
++        safe_close(pipefd[0]);
++        assert_se(waitpid(child, &status, 0) == child);
++        assert_se(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
++        return shmid;
++}
++
++static void test_remove_ipc(uid_t uid, bool remove_ipc) {
++        _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
++        _cleanup_(sd_bus_slot_unrefp) sd_bus_slot *slot = NULL;
++        TestSession session = { .fifo = -EBADF };
++        const struct passwd *pw;
++        struct shmid_ds info;
++        usec_t until;
++        int shmid;
++
++        assert_se(pw = getpwuid(uid));
++        spawn_leader(&session, pw);
++        assert_se(sd_bus_open_system(&bus) >= 0);
++        assert_se(create_test_session(bus, &session, uid, false, NULL) >= 0);
++        assert_se(bus_match_signal(bus, &slot, bus_login_mgr, "SessionRemoved", session_signal, &session) >= 0);
++        shmid = create_shm_as_user(pw);
++        assert_se(shmctl(shmid, IPC_STAT, &info) == 0);
++        assert_se(info.shm_perm.uid == uid);
++
++        assert_se(bus_call_method(bus, bus_login_mgr, "TerminateUser", NULL, NULL, "u", (uint32_t) uid) >= 0);
++        session.fifo = safe_close(session.fifo);
++        wait_session_removed(bus, &session);
++        until = now(CLOCK_MONOTONIC) + TEST_TIMEOUT;
++        for (;;) {
++                int r = shmctl(shmid, IPC_STAT, &info);
++
++                if (remove_ipc) {
++                        if (r < 0 && IN_SET(errno, EIDRM, EINVAL))
++                                break;
++                } else if (r >= 0)
++                        break;
++
++                assert_se(now(CLOCK_MONOTONIC) < until);
++                usleep(100 * USEC_PER_MSEC);
++        }
++        if (!remove_ipc)
++                assert_se(shmctl(shmid, IPC_RMID, NULL) == 0);
++        free(session.id);
++        free(session.path);
++}
++
+ typedef struct PrepareSignals {
+         unsigned started;
+         unsigned finished;
+Index: systemd/test/units/testsuite-35-coverage.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35-coverage.sh
++++ systemd/test/units/testsuite-35-coverage.sh
+@@ -57,6 +58,18 @@ testcase_extended_dbus_sessions() {
+     assert_eq "$(logind_test_property NCurrentSessions)" "t $baseline"
+ }
+ 
++testcase_extended_remove_ipc() {
++    local uid
++
++    logind_test_setup
++    uid=$(id -u logind-bus-test)
++    for value in yes no; do
++        echo "RemoveIPC=$value" >>/run/systemd/logind.conf.d/99-integration-coverage.conf
++        logind_test_restart
++        timeout 120 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration remove-ipc "$uid" "$value"
++    done
++}
++
+ testcase_extended_inhibitors() {
+     local baseline
+ 
+

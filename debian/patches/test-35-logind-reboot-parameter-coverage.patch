@@ -1,0 +1,86 @@
+Description: Cover reboot to firmware setup and boot loader parameters
+
+Check the logind D-Bus setters, exported properties, and runtime marker files
+for firmware setup and boot loader menu scheduling.
+
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -722,7 +747,7 @@ static void cancel_schedule(sd_bus *bus,
+ 
+ static void test_schedule(void) {
+         _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
+-        _cleanup_free_ char *wall = NULL, *parameter = NULL;
++        _cleanup_free_ char *wall = NULL, *parameter = NULL, *menu_contents = NULL;
+         int enabled;
+ 
+         assert_se(sd_bus_open_system(&bus) >= 0);
+@@ -784,6 +809,25 @@ static void test_schedule(void) {
+         check_string(bus, bus_login_mgr, "RebootParameter", "");
+         expect_error(bus, bus_login_mgr, "SetRebootParameter", SD_BUS_ERROR_INVALID_ARGS, "s", "\xc3\xa9");
+         assert_se(bus_call_method(bus, bus_login_mgr, "SetRebootParameter", NULL, NULL, "s", parameter) >= 0);
++
++        check_bool(bus, bus_login_mgr, "RebootToFirmwareSetup", false);
++        assert_se(bus_call_method(bus, bus_login_mgr, "SetRebootToFirmwareSetup", NULL, NULL, "b", true) >= 0);
++        check_bool(bus, bus_login_mgr, "RebootToFirmwareSetup", true);
++        assert_se(access("/run/systemd/reboot-to-firmware-setup", F_OK) >= 0);
++        assert_se(bus_call_method(bus, bus_login_mgr, "SetRebootToFirmwareSetup", NULL, NULL, "b", false) >= 0);
++        check_bool(bus, bus_login_mgr, "RebootToFirmwareSetup", false);
++        assert_se(access("/run/systemd/reboot-to-firmware-setup", F_OK) < 0 && errno == ENOENT);
++
++        assert_se(bus_call_method(bus, bus_login_mgr, "SetRebootToBootLoaderMenu", NULL, NULL,
++                                  "t", UINT64_C(2) * USEC_PER_SEC) >= 0);
++        assert_se(get_u64(bus, bus_login_mgr, "RebootToBootLoaderMenu") == UINT64_C(2) * USEC_PER_SEC);
++        assert_se(read_one_line_file("/run/systemd/reboot-to-boot-loader-menu", &menu_contents) >= 0);
++        assert_se(streq(menu_contents, "2000000"));
++        menu_contents = mfree(menu_contents);
++        assert_se(bus_call_method(bus, bus_login_mgr, "SetRebootToBootLoaderMenu", NULL, NULL, "t", UINT64_MAX) >= 0);
++        assert_se(get_u64(bus, bus_login_mgr, "RebootToBootLoaderMenu") == UINT64_MAX);
++        assert_se(access("/run/systemd/reboot-to-boot-loader-menu", F_OK) < 0 && errno == ENOENT);
++        expect_error(bus, bus_login_mgr, "SetRebootToBootLoaderEntry", SD_BUS_ERROR_INVALID_ARGS, "s", "../invalid");
+         assert_se(bus_call_method(bus, bus_login_mgr, "SetWallMessage", NULL, NULL, "sb", wall, enabled) >= 0);
+ }
+ 
+Index: systemd/test/units/testsuite-35-coverage.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35-coverage.sh
++++ systemd/test/units/testsuite-35-coverage.sh
+@@ -182,11 +182,37 @@ EOF
+ }
+ 
+ testcase_extended_schedule() {
++    local dropin=/run/systemd/system/systemd-logind.service.d/99-test-35-schedule.conf
++
+     logind_test_setup
++    test ! -e "$dropin"
++    test ! -L "$dropin"
++    test ! -e /run/systemd/reboot-to-firmware-setup
++    test ! -L /run/systemd/reboot-to-firmware-setup
++    test ! -e /run/systemd/reboot-to-boot-loader-menu
++    test ! -L /run/systemd/reboot-to-boot-loader-menu
++    trap logind_schedule_cleanup EXIT
++    mkdir -p "${dropin%/*}"
++    cat >"$dropin" <<'EOF'
++[Service]
++Environment=SYSTEMD_REBOOT_TO_FIRMWARE_SETUP=1
++Environment=SYSTEMD_REBOOT_TO_BOOT_LOADER_MENU=1
++EOF
++    systemctl daemon-reload
++    logind_test_restart
+     timeout 90 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration schedule "$(id -u logind-bus-test)"
+     test ! -e /run/systemd/shutdown/scheduled
+ }
+ 
++logind_schedule_cleanup() (
++    set +e
++    rm -f /run/systemd/system/systemd-logind.service.d/99-test-35-schedule.conf
++    rm -f /run/systemd/reboot-to-firmware-setup /run/systemd/reboot-to-boot-loader-menu
++    systemctl daemon-reload
++    logind_test_cleanup
++    return 0
++)
++
+ logind_action_cleanup() (
+     set +e
+     local target

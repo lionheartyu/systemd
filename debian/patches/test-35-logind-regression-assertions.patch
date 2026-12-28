@@ -1,0 +1,47 @@
+Description: Strengthen shutdown and KillExcludeUsers regression assertions
+Forwarded: no
+Last-Update: 2026-12-23
+
+Index: systemd/test/units/testsuite-35-coverage.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35-coverage.sh
++++ systemd/test/units/testsuite-35-coverage.sh
+@@ -279,4 +279,5 @@
+ testcase_extended_schedule_survives_failed_action() {
+     local masked=/run/systemd/system/poweroff.target
++    local scheduled expected
+ 
+     logind_test_setup
+@@ -286,8 +287,10 @@
+     # Schedule a valid future action first, then make the immediate action
+     # fail at StartUnit. The pending schedule must remain intact.
++    scheduled=$(date -d '+10 minutes' '+%s000000')
+     busctl call org.freedesktop.login1 /org/freedesktop/login1 \
+-        org.freedesktop.login1.Manager ScheduleShutdown st poweroff "$(date -d '+10 minutes' '+%s000000')"
+-    assert_in 'poweroff' "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
+-        org.freedesktop.login1.Manager ScheduledShutdown)"
++        org.freedesktop.login1.Manager ScheduleShutdown st poweroff "$scheduled"
++    expected="(st) \"poweroff\" $scheduled"
++    assert_eq "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager ScheduledShutdown)" "$expected"
+     ln -s /dev/null "$masked"
+     systemctl daemon-reload
+@@ -297,6 +300,6 @@
+         return 1
+     fi
+-    assert_in 'poweroff' "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
+-        org.freedesktop.login1.Manager ScheduledShutdown)"
++    assert_eq "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager ScheduledShutdown)" "$expected"
+ }
+ 
+@@ -313,4 +316,9 @@
+ testcase_extended_empty_kill_exclude_users() {
+     logind_test_setup
++
++    # The default applies only when the option is unset.
++    assert_eq "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager KillExcludeUsers)" 'as 1 "root"'
++
+     echo 'KillExcludeUsers=' >>/run/systemd/logind.conf.d/99-integration-coverage.conf
+     logind_test_restart

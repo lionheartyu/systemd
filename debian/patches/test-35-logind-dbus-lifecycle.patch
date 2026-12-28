@@ -1,0 +1,509 @@
+Description: Exercise logind session and user objects through the real system bus
+ Create independent session leaders using the legacy and PIDFD interfaces,
+ assert object properties, signals, idle aggregation and signal delivery, and
+ exercise the session limit and recovery. Run only in the TEST-35 guest.
+Author: dongshengyuan <dongshengyuan@uniontech.com>
+Forwarded: no
+Last-Update: 2026-12-21
+--- a/src/login/meson.build
++++ b/src/login/meson.build
+@@ -89,0 +90,4 @@ executables += [
++                'sources' : files('test-logind-integration.c'),
++                'type' : 'manual',
++        },
++        test_template + {
+--- /dev/null
++++ b/src/login/test-logind-integration.c
+@@ -0,0 +1,433 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++
++/* Run only from TEST-35: these tests create and terminate real sessions in the test guest. */
++
++#include <fcntl.h>
++#include <pwd.h>
++#include <signal.h>
++#include <sys/prctl.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include "alloc-util.h"
++#include "audit-util.h"
++#include "bus-common-errors.h"
++#include "bus-locator.h"
++#include "fd-util.h"
++#include "fileio.h"
++#include "format-util.h"
++#include "parse-util.h"
++#include "pidref.h"
++#include "string-util.h"
++#include "tests.h"
++#include "user-util.h"
++
++#define TEST_TIMEOUT (30 * USEC_PER_SEC)
++
++typedef struct TestSession {
++        pid_t leader;
++        char *id;
++        char *path;
++        int fifo;
++        unsigned removed_signals;
++        unsigned locks;
++        unsigned unlocks;
++} TestSession;
++
++static BusLocator session_locator(const TestSession *s) {
++        return (BusLocator) {
++                .destination = bus_login_mgr->destination,
++                .path = s->path,
++                .interface = "org.freedesktop.login1.Session",
++        };
++}
++
++static void check_string(sd_bus *bus, const BusLocator *object, const char *property, const char *expected) {
++        _cleanup_free_ char *value = NULL;
++
++        assert_se(bus_get_property_string(bus, object, property, NULL, &value) >= 0);
++        log_info("%s.%s: expected <%s>, got <%s>", object->interface, property, expected, value);
++        assert_se(streq(value, expected));
++}
++
++static uint64_t get_u64(sd_bus *bus, const BusLocator *object, const char *property) {
++        uint64_t value;
++
++        assert_se(bus_get_property_trivial(bus, object, property, NULL, 't', &value) >= 0);
++        return value;
++}
++
++static void check_bool(sd_bus *bus, const BusLocator *object, const char *property, bool expected) {
++        int value;
++
++        assert_se(bus_get_property_trivial(bus, object, property, NULL, 'b', &value) >= 0);
++        assert_se(!!value == expected);
++}
++
++static void wait_count(sd_bus *bus, const unsigned *value, unsigned expected) {
++        usec_t until = now(CLOCK_MONOTONIC) + TEST_TIMEOUT;
++
++        while (*value < expected) {
++                assert_se(now(CLOCK_MONOTONIC) < until);
++                assert_se(sd_bus_process(bus, NULL) >= 0);
++                if (*value < expected)
++                        assert_se(sd_bus_wait(bus, 100 * USEC_PER_MSEC) >= 0);
++        }
++        assert_se(*value == expected);
++}
++
++static int session_signal(sd_bus_message *message, void *userdata, sd_bus_error *error) {
++        TestSession *s = ASSERT_PTR(userdata);
++        const char *member = sd_bus_message_get_member(message), *id, *path;
++
++        if (streq(member, "SessionRemoved")) {
++                assert_se(sd_bus_message_read(message, "so", &id, &path) > 0);
++                if (!streq_ptr(id, s->id))
++                        return 0;
++                assert_se(streq(path, s->path));
++                s->removed_signals++;
++        } else if (streq_ptr(sd_bus_message_get_path(message), s->path)) {
++                if (streq(member, "Lock"))
++                        s->locks++;
++                else if (streq(member, "Unlock"))
++                        s->unlocks++;
++        }
++        return 0;
++}
++
++static void check_lookup(sd_bus *bus, const char *method, const char *signature, uint32_t argument, const char *expected) {
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        const char *path;
++
++        assert_se(bus_call_method(bus, bus_login_mgr, method, NULL, &reply, signature, argument) >= 0);
++        assert_se(sd_bus_message_read(reply, "o", &path) > 0);
++        assert_se(streq(path, expected));
++}
++
++static void wait_session_removed(sd_bus *bus, TestSession *s) {
++        _cleanup_(sd_bus_error_free) sd_bus_error error = SD_BUS_ERROR_NULL;
++        usec_t until = now(CLOCK_MONOTONIC) + TEST_TIMEOUT;
++
++        for (;;) {
++                int r;
++
++                sd_bus_error_free(&error);
++                r = bus_call_method(bus, bus_login_mgr, "GetSession", &error, NULL, "s", s->id);
++                if (r < 0) {
++                        assert_se(sd_bus_error_has_name(&error, BUS_ERROR_NO_SUCH_SESSION));
++                        break;
++                }
++                assert_se(now(CLOCK_MONOTONIC) < until);
++                usleep(100 * USEC_PER_MSEC);
++        }
++        wait_count(bus, &s->removed_signals, 1);
++        assert_se(waitpid(s->leader, NULL, 0) == s->leader);
++        s->leader = 0;
++}
++
++static void spawn_leader(TestSession *s, const struct passwd *pw) {
++        int ready[2];
++        char c;
++        pid_t parent = getpid();
++
++        assert_se(pipe2(ready, O_CLOEXEC) >= 0);
++        s->leader = fork();
++        assert_se(s->leader >= 0);
++        if (s->leader == 0) {
++                safe_close(ready[0]);
++                if (setresgid(pw->pw_gid, pw->pw_gid, pw->pw_gid) < 0 ||
++                    setresuid(pw->pw_uid, pw->pw_uid, pw->pw_uid) < 0 ||
++                    prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent)
++                        _exit(EXIT_FAILURE);
++                if (write(ready[1], "1", 1) != 1)
++                        _exit(EXIT_FAILURE);
++                safe_close(ready[1]);
++                for (;;)
++                        pause();
++        }
++        safe_close(ready[1]);
++        assert_se(read(ready[0], &c, 1) == 1);
++        safe_close(ready[0]);
++}
++
++static int create_test_session(sd_bus *bus, TestSession *s, uid_t uid, bool use_pidfd, sd_bus_error *error) {
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        _cleanup_(pidref_done) PidRef ref = PIDREF_NULL;
++        const char *id, *path, *runtime, *seat;
++        uint32_t returned_uid, vt;
++        int fd, existing, r;
++
++        if (use_pidfd) {
++                assert_se(pidref_set_pid(&ref, s->leader) >= 0);
++                assert_se(ref.fd >= 0);
++                r = bus_call_method(bus, bus_login_mgr, "CreateSessionWithPIDFD", error, &reply,
++                                    "uhsssssussbssta(sv)", (uint32_t) uid, ref.fd,
++                                    "test-logind-integration", "x11", "user", "test-desktop", "", 0U,
++                                    "", ":35", true, "remote-test-user", "test.invalid", UINT64_C(0), 0);
++        } else
++                r = bus_call_method(bus, bus_login_mgr, "CreateSession", error, &reply,
++                                    "uusssssussbssa(sv)", (uint32_t) uid, (uint32_t) s->leader,
++                                    "test-logind-integration", "x11", "user", "test-desktop", "", 0U,
++                                    "", ":35", true, "remote-test-user", "test.invalid", 0);
++        if (r < 0)
++                return r;
++
++        assert_se(sd_bus_message_read(reply, "soshusub", &id, &path, &runtime, &fd, &returned_uid, &seat, &vt, &existing) > 0);
++        assert_se(returned_uid == uid);
++        assert_se(isempty(seat));
++        assert_se(vt == 0);
++        assert_se(!existing);
++        assert_se(s->id = strdup(id));
++        assert_se(s->path = strdup(path));
++        s->fifo = fcntl(fd, F_DUPFD_CLOEXEC, 3);
++        assert_se(s->fifo >= 0);
++        return 0;
++}
++
++static void check_session_properties(sd_bus *bus, const TestSession *s, const struct passwd *pw) {
++        BusLocator object = session_locator(s);
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        _cleanup_free_ char *scope = NULL, *cgroup = NULL, *filename = NULL;
++        const char *path;
++        uint32_t uid, leader, vt, audit;
++
++        check_string(bus, &object, "Id", s->id);
++        check_string(bus, &object, "Name", pw->pw_name);
++        check_string(bus, &object, "TTY", "");
++        check_string(bus, &object, "Display", ":35");
++        check_string(bus, &object, "RemoteHost", "test.invalid");
++        check_string(bus, &object, "RemoteUser", "remote-test-user");
++        check_string(bus, &object, "Service", "test-logind-integration");
++        check_string(bus, &object, "Desktop", "test-desktop");
++        check_string(bus, &object, "Type", "x11");
++        check_string(bus, &object, "Class", "user");
++        check_string(bus, &object, "State", "active");
++        check_bool(bus, &object, "Remote", true);
++        check_bool(bus, &object, "Active", true); /* Seatless sessions are always active. */
++        check_bool(bus, &object, "LockedHint", false);
++
++        assert_se(bus_get_property(bus, &object, "User", NULL, &reply, "(uo)") >= 0);
++        assert_se(sd_bus_message_read(reply, "(uo)", &uid, &path) > 0);
++        assert_se(uid == pw->pw_uid);
++        check_lookup(bus, "GetUser", "u", uid, path);
++        check_lookup(bus, "GetUserByPID", "u", s->leader, path);
++        check_lookup(bus, "GetSessionByPID", "u", s->leader, s->path);
++        assert_se(bus_get_property_trivial(bus, &object, "Leader", NULL, 'u', &leader) >= 0);
++        assert_se(leader == (uint32_t) s->leader);
++        assert_se(bus_get_property_trivial(bus, &object, "VTNr", NULL, 'u', &vt) >= 0);
++        assert_se(vt == 0);
++        assert_se(bus_get_property_trivial(bus, &object, "Audit", NULL, 'u', &audit) >= 0);
++        uint32_t expected_audit = 0;
++        (void) audit_session_from_pid(s->leader, &expected_audit);
++        /* A conflicting inherited audit ID is deliberately discarded by logind. */
++        assert_se(audit == expected_audit || audit == UINT32_MAX);
++
++        assert_se(bus_get_property_string(bus, &object, "Scope", NULL, &scope) >= 0);
++        assert_se(asprintf(&filename, "/proc/"PID_FMT"/cgroup", s->leader) >= 0);
++        assert_se(read_full_file(filename, &cgroup, NULL) >= 0);
++        assert_se(strstr(cgroup, scope));
++}
++
++static void check_user(sd_bus *bus, const struct passwd *pw, TestSession sessions[static 2]) {
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        _cleanup_free_ char *path = NULL, *runtime = NULL, *service = NULL, *slice = NULL;
++        const char *id, *p;
++        uint32_t uid, gid;
++        unsigned found = 0;
++        struct stat st;
++
++        assert_se(asprintf(&path, "/org/freedesktop/login1/user/_"UID_FMT, pw->pw_uid) >= 0);
++        BusLocator object = { bus_login_mgr->destination, path, "org.freedesktop.login1.User" };
++        check_string(bus, &object, "Name", pw->pw_name);
++        assert_se(bus_get_property_trivial(bus, &object, "UID", NULL, 'u', &uid) >= 0);
++        assert_se(uid == pw->pw_uid);
++        assert_se(bus_get_property_trivial(bus, &object, "GID", NULL, 'u', &gid) >= 0);
++        assert_se(gid == pw->pw_gid);
++        assert_se(asprintf(&runtime, "/run/user/"UID_FMT, pw->pw_uid) >= 0);
++        check_string(bus, &object, "RuntimePath", runtime);
++        assert_se(stat(runtime, &st) >= 0);
++        assert_se(st.st_uid == pw->pw_uid);
++        assert_se(st.st_gid == pw->pw_gid);
++        assert_se((st.st_mode & 07777) == 0700);
++        assert_se(asprintf(&service, "user@"UID_FMT".service", pw->pw_uid) >= 0);
++        assert_se(asprintf(&slice, "user-"UID_FMT".slice", pw->pw_uid) >= 0);
++        check_string(bus, &object, "Service", service);
++        check_string(bus, &object, "Slice", slice);
++        check_string(bus, &object, "State", "active");
++        check_bool(bus, &object, "Linger", false);
++
++        assert_se(bus_get_property(bus, &object, "Sessions", NULL, &reply, "a(so)") >= 0);
++        assert_se(sd_bus_message_enter_container(reply, 'a', "(so)") > 0);
++        while (sd_bus_message_read(reply, "(so)", &id, &p) > 0)
++                for (size_t i = 0; i < 2; i++)
++                        if (streq(id, sessions[i].id)) {
++                                assert_se(streq(p, sessions[i].path));
++                                found |= 1U << i;
++                        }
++        assert_se(found == 3);
++}
++
++static void check_lock_signals(sd_bus *bus, TestSession sessions[static 2]) {
++        BusLocator object = session_locator(sessions);
++
++        log_info("Checking per-session and broadcast lock/unlock signals");
++        assert_se(bus_call_method(bus, &object, "Lock", NULL, NULL, NULL) >= 0);
++        wait_count(bus, &sessions[0].locks, 1);
++        assert_se(bus_call_method(bus, &object, "Unlock", NULL, NULL, NULL) >= 0);
++        wait_count(bus, &sessions[0].unlocks, 1);
++        assert_se(bus_call_method(bus, bus_login_mgr, "LockSession", NULL, NULL, "s", sessions[0].id) >= 0);
++        wait_count(bus, &sessions[0].locks, 2);
++        assert_se(bus_call_method(bus, bus_login_mgr, "UnlockSession", NULL, NULL, "s", sessions[0].id) >= 0);
++        wait_count(bus, &sessions[0].unlocks, 2);
++        assert_se(bus_call_method(bus, bus_login_mgr, "LockSessions", NULL, NULL, NULL) >= 0);
++        wait_count(bus, &sessions[0].locks, 3);
++        wait_count(bus, &sessions[1].locks, 1);
++        assert_se(bus_call_method(bus, bus_login_mgr, "UnlockSessions", NULL, NULL, NULL) >= 0);
++        wait_count(bus, &sessions[0].unlocks, 3);
++        wait_count(bus, &sessions[1].unlocks, 1);
++}
++
++static void check_hints(sd_bus *bus, TestSession sessions[static 2], uid_t uid) {
++        _cleanup_free_ char *path = NULL;
++        uint64_t stamp, before = now(CLOCK_MONOTONIC), realtime = now(CLOCK_REALTIME);
++
++        assert_se(asprintf(&path, "/org/freedesktop/login1/user/_"UID_FMT, uid) >= 0);
++        BusLocator user = { bus_login_mgr->destination, path, "org.freedesktop.login1.User" };
++        for (size_t i = 0; i < 2; i++) {
++                BusLocator object = session_locator(sessions + i);
++
++                assert_se(bus_call_method(bus, &object, "SetLockedHint", NULL, NULL, "b", true) >= 0);
++                check_bool(bus, &object, "LockedHint", true);
++                assert_se(bus_call_method(bus, &object, "SetLockedHint", NULL, NULL, "b", false) >= 0);
++                check_bool(bus, &object, "LockedHint", false);
++                assert_se(bus_call_method(bus, &object, "SetIdleHint", NULL, NULL, "b", true) >= 0);
++                check_bool(bus, &object, "IdleHint", true);
++                stamp = get_u64(bus, &object, "IdleSinceHintMonotonic");
++                assert_se(stamp >= before && stamp <= now(CLOCK_MONOTONIC));
++                assert_se(get_u64(bus, &object, "IdleSinceHint") >= realtime);
++                assert_se(bus_call_method(bus, &object, "SetIdleHint", NULL, NULL, "b", true) >= 0);
++                assert_se(get_u64(bus, &object, "IdleSinceHintMonotonic") == stamp);
++        }
++        check_bool(bus, &user, "IdleHint", true);
++        assert_se(get_u64(bus, &user, "IdleSinceHint") >= realtime);
++        assert_se(get_u64(bus, &user, "IdleSinceHintMonotonic") >= before);
++        BusLocator object = session_locator(sessions);
++        assert_se(bus_call_method(bus, &object, "SetIdleHint", NULL, NULL, "b", false) >= 0);
++        check_bool(bus, &object, "IdleHint", false);
++        check_bool(bus, &user, "IdleHint", false);
++}
++
++static void check_stopped(pid_t pid) {
++        usec_t until = now(CLOCK_MONOTONIC) + TEST_TIMEOUT;
++        int status;
++
++        for (;;) {
++                pid_t r = waitpid(pid, &status, WUNTRACED|WNOHANG);
++                assert_se(r >= 0);
++                if (r == pid)
++                        break;
++                assert_se(now(CLOCK_MONOTONIC) < until);
++                usleep(100 * USEC_PER_MSEC);
++        }
++        assert_se(WIFSTOPPED(status));
++        assert_se(WSTOPSIG(status) == SIGSTOP);
++}
++
++static void check_continued(pid_t pid) {
++        usec_t until = now(CLOCK_MONOTONIC) + TEST_TIMEOUT;
++        int status;
++
++        for (;;) {
++                pid_t r = waitpid(pid, &status, WCONTINUED|WNOHANG);
++                assert_se(r >= 0);
++                if (r == pid)
++                        break;
++                assert_se(now(CLOCK_MONOTONIC) < until);
++                usleep(100 * USEC_PER_MSEC);
++        }
++        assert_se(WIFCONTINUED(status));
++}
++
++static void test_sessions(uid_t uid) {
++        _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
++        sd_bus_slot *slots[6] = {};
++        _cleanup_(sd_bus_error_free) sd_bus_error error = SD_BUS_ERROR_NULL;
++        TestSession sessions[3] = { { .fifo = -EBADF }, { .fifo = -EBADF }, { .fifo = -EBADF } };
++        const struct passwd *pw;
++        uint64_t baseline;
++
++        assert_se(pw = getpwuid(uid));
++        /* Fork before opening the bus or any session FIFOs, so the children cannot retain them. */
++        for (size_t i = 0; i < ELEMENTSOF(sessions); i++)
++                spawn_leader(sessions + i, pw);
++        assert_se(sd_bus_open_system(&bus) >= 0);
++        baseline = get_u64(bus, bus_login_mgr, "NCurrentSessions");
++
++        for (size_t i = 0; i < 2; i++) {
++                assert_se(create_test_session(bus, sessions + i, uid, i > 0, NULL) >= 0);
++                BusLocator object = session_locator(sessions + i);
++                assert_se(bus_match_signal(bus, &slots[i*3], bus_login_mgr, "SessionRemoved", session_signal, sessions + i) >= 0);
++                assert_se(bus_match_signal(bus, &slots[i*3+1], &object, "Lock", session_signal, sessions + i) >= 0);
++                assert_se(bus_match_signal(bus, &slots[i*3+2], &object, "Unlock", session_signal, sessions + i) >= 0);
++                check_session_properties(bus, sessions + i, pw);
++        }
++        assert_se(!streq(sessions[0].id, sessions[1].id));
++        assert_se(!streq(sessions[0].path, sessions[1].path));
++        assert_se(get_u64(bus, bus_login_mgr, "NCurrentSessions") == baseline + 2);
++        check_user(bus, pw, sessions);
++        check_lock_signals(bus, sessions);
++        check_hints(bus, sessions, uid);
++
++        log_info("Checking session limit rejects a third leader without registering it");
++        assert_se(get_u64(bus, bus_login_mgr, "SessionsMax") == baseline + 2);
++        assert_se(create_test_session(bus, sessions + 2, uid, false, &error) < 0);
++        assert_se(sd_bus_error_has_name(&error, SD_BUS_ERROR_LIMITS_EXCEEDED));
++        assert_se(get_u64(bus, bus_login_mgr, "NCurrentSessions") == baseline + 2);
++
++        log_info("Checking KillSession/KillUser signals reach the selected leader");
++        BusLocator object = session_locator(sessions);
++        assert_se(bus_call_method(bus, &object, "Kill", NULL, NULL, "si", "leader", SIGSTOP) >= 0);
++        check_stopped(sessions[0].leader);
++        assert_se(bus_call_method(bus, bus_login_mgr, "KillSession", NULL, NULL, "ssi", sessions[0].id, "leader", SIGCONT) >= 0);
++        check_continued(sessions[0].leader);
++        assert_se(bus_call_method(bus, bus_login_mgr, "KillSession", NULL, NULL, "ssi", sessions[0].id, "all", SIGSTOP) >= 0);
++        check_stopped(sessions[0].leader);
++        assert_se(bus_call_method(bus, bus_login_mgr, "KillUser", NULL, NULL, "ui", (uint32_t) uid, SIGCONT) >= 0);
++        check_continued(sessions[0].leader);
++
++        assert_se(bus_call_method(bus, &object, "Terminate", NULL, NULL, NULL) >= 0);
++        sessions[0].fifo = safe_close(sessions[0].fifo);
++        wait_session_removed(bus, sessions);
++        /* Once one slot is free, a new session can be created. */
++        sd_bus_error_free(&error);
++        assert_se(create_test_session(bus, sessions + 2, uid, false, &error) >= 0);
++        assert_se(bus_call_method(bus, bus_login_mgr, "TerminateSession", NULL, NULL, "s", sessions[2].id) >= 0);
++        sessions[2].fifo = safe_close(sessions[2].fifo);
++        assert_se(waitpid(sessions[2].leader, NULL, 0) == sessions[2].leader);
++        sessions[2].leader = 0;
++        assert_se(bus_call_method(bus, bus_login_mgr, "TerminateUser", NULL, NULL, "u", (uint32_t) uid) >= 0);
++        sessions[1].fifo = safe_close(sessions[1].fifo);
++        wait_session_removed(bus, sessions + 1);
++
++        for (size_t i = 0; i < ELEMENTSOF(sessions); i++) {
++                free(sessions[i].id);
++                free(sessions[i].path);
++        }
++        for (size_t i = 0; i < ELEMENTSOF(slots); i++)
++                sd_bus_slot_unref(slots[i]);
++}
++
++int main(int argc, char *argv[]) {
++        uid_t uid;
++
++        test_setup_logging(LOG_INFO);
++        /* The shell driver also checks this marker before changing any service or user state. */
++        assert_se(access("/run/systemd/test-logind-integration", F_OK) >= 0);
++        assert_se(argc == 3);
++        assert_se(parse_uid(argv[2], &uid) >= 0);
++        assert_se(uid != 0);
++        assert_se(streq(argv[1], "sessions"));
++        test_sessions(uid);
++        return 0;
++}
+--- /dev/null
++++ b/test/units/testsuite-35-coverage.sh
+@@ -0,0 +1,50 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: LGPL-2.1-or-later
++
++# Sourced by testsuite-35.sh. All changes are confined to the test guest.
++
++logind_test_property() {
++    busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager "$1"
++}
++
++logind_test_cleanup() (
++    set +e
++    loginctl disable-linger logind-bus-test
++    loginctl terminate-user logind-bus-test
++    pkill -KILL -u logind-bus-test
++    userdel -r logind-bus-test
++    rm -f /run/systemd/logind.conf.d/99-integration-coverage.conf /run/systemd/test-logind-integration
++    systemctl restart systemd-logind.service
++    return 0
++)
++
++logind_test_setup() {
++    # TEST-35's private user is created by its entry point. Refuse accidental standalone use.
++    id logind-test-user
++    useradd -m -s /bin/bash logind-bus-test
++    trap logind_test_cleanup EXIT
++    mkdir -p /run/systemd/logind.conf.d
++    cat >/run/systemd/logind.conf.d/99-integration-coverage.conf <<EOF
++[Login]
++KillUserProcesses=yes
++UserStopDelaySec=0
++IdleAction=ignore
++StopIdleSessionSec=infinity
++EOF
++    touch /run/systemd/test-logind-integration
++    systemctl restart systemd-logind.service
++}
++
++testcase_extended_dbus_sessions() {
++    local baseline uid
++
++    logind_test_setup
++    baseline=$(logind_test_property NCurrentSessions)
++    baseline=${baseline#t }
++    echo "SessionsMax=$((baseline + 2))" >>/run/systemd/logind.conf.d/99-integration-coverage.conf
++    systemctl restart systemd-logind.service
++    uid=$(id -u logind-bus-test)
++    timeout 180 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration sessions "$uid"
++    timeout 30 bash -c 'while [[ -d /run/user/"$1" ]]; do sleep .1; done' _ "$uid"
++    assert_eq "$(logind_test_property NCurrentSessions)" "t $baseline"
++}
+--- a/test/units/testsuite-35.sh
++++ b/test/units/testsuite-35.sh
+@@ -655,0 +656,3 @@ EOF
++# shellcheck source=test/units/testsuite-35-coverage.sh
++. "$(dirname "$0")"/testsuite-35-coverage.sh
++

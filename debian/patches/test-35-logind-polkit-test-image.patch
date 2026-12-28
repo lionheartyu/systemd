@@ -1,0 +1,37 @@
+Index: systemd/test/TEST-35-LOGIN/test.sh
+===================================================================
+--- systemd.orig/test/TEST-35-LOGIN/test.sh
++++ systemd/test/TEST-35-LOGIN/test.sh
+@@ -8,7 +8,32 @@ TEST_DESCRIPTION="Tests for systemd-logi
+ . "${TEST_BASE_DIR:?}/test-functions"
+ 
+ test_append_files() {
++    local root="${1:?}"
++
+     image_install -o evemu-device evemu-event
++
++    # The extended power tests create an inhibitor from a different UID. That
++    # request is authorized through polkit, so the test image needs a polkit
++    # daemon even though the regular logind tests do not.
++    inst_binary /usr/lib/polkit-1/polkitd
++    image_install /usr/lib/systemd/system/polkit.service
++    image_install /usr/lib/sysusers.d/polkitd.conf
++    image_install /usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service
++    image_install /usr/share/dbus-1/system.d/org.freedesktop.PolicyKit1.conf
++    image_install /usr/share/polkit-1/actions/org.freedesktop.login1.policy
++
++    # Keep this authorization limited to the temporary user and the two block
++    # inhibitor actions exercised by test-logind-integration.
++    mkdir -p "$root/etc/polkit-1/rules.d"
++    cat >"$root/etc/polkit-1/rules.d/49-systemd-test-login.rules" <<'EOF'
++polkit.addRule(function(action, subject) {
++    if (subject.user == "logind-bus-test" &&
++        (action.id == "org.freedesktop.login1.inhibit-block-shutdown" ||
++         action.id == "org.freedesktop.login1.inhibit-block-sleep"))
++        return polkit.Result.YES;
++});
++EOF
++
+     instmods uinput
+     generate_module_dependencies
+ }

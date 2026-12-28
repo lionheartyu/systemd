@@ -1,0 +1,13 @@
+Index: systemd/test/units/testsuite-35-coverage.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35-coverage.sh
++++ systemd/test/units/testsuite-35-coverage.sh
+@@ -685,7 +685,7 @@ EOF
+     systemd-inhibit --what=handle-power-key:handle-suspend-key:handle-hibernate-key:handle-reboot-key:handle-lid-switch \
+         --mode=block --who=TEST-35 --why='verify logind key inhibitor handling' sleep 180 &
+     inhibitor_pid=$!
+-    timeout 20 bash -c 'until loginctl list-inhibitors --no-legend | grep -q handle-power-key; do sleep .1; done'
++    timeout 20 bash -c 'until systemd-inhibit --list --no-pager | grep -q handle-power-key; do sleep .1; done'
+     # The integration helper sends short and long key presses for all five
+     # controls and asserts the configured ignore/lock behavior while their
+     # corresponding inhibitor locks are held.

@@ -1,0 +1,24 @@
+Description: Keep TEST-35 coverage markers outside shell commands and here-documents
+ Coverage comments must not interrupt a continued busctl command or become data
+ in the property table. Keep UserTasksMax in the logind configuration here-doc.
+Forwarded: no
+
+--- a/test/units/testsuite-35-coverage.sh
++++ b/test/units/testsuite-35-coverage.sh
+@@ -164,0 +165,2 @@
++UserTasksMax|t 18446744073709551615
++EOF
+@@ -169,2 +170,0 @@
+-UserTasksMax|t 18446744073709551615
+-EOF
+@@ -196,0 +197 @@
++UserTasksMax=512
+@@ -200 +200,0 @@
+-UserTasksMax=512
+@@ -272 +271,0 @@
+-    busctl call org.freedesktop.login1 /org/freedesktop/login1 \
+@@ -274,0 +274,2 @@
++    busctl call org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager SetRebootToBootLoaderEntry s test-entry
+@@ -277 +277,0 @@
+-        org.freedesktop.login1.Manager SetRebootToBootLoaderEntry s test-entry

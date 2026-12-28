@@ -1,0 +1,177 @@
+Description: Verify logind inhibitor ownership, limits and invalid requests
+ Hold actual inhibitor file descriptors, assert complete ListInhibitors entries,
+ aggregate properties and last-close cleanup. Exercise invalid requests with
+ exact D-Bus error names and test allocation failure and recovery at the limit.
+Author: dongshengyuan <dongshengyuan@uniontech.com>
+Forwarded: no
+Last-Update: 2026-12-21
+--- a/src/login/test-logind-integration.c
++++ b/src/login/test-logind-integration.c
+@@ -351,0 +352,143 @@ static void check_continued(pid_t pid) {
++static void expect_error(sd_bus *bus, const BusLocator *object, const char *method, const char *name, const char *types, ...) {
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *message = NULL;
++        _cleanup_(sd_bus_error_free) sd_bus_error error = SD_BUS_ERROR_NULL;
++        va_list ap;
++
++        assert_se(bus_message_new_method_call(bus, &message, object, method) >= 0);
++        va_start(ap, types);
++        assert_se(sd_bus_message_appendv(message, types, ap) >= 0);
++        va_end(ap);
++        assert_se(sd_bus_call(bus, message, TEST_TIMEOUT, &error, NULL) < 0);
++        log_info("%s: expected %s, got %s (%s)", method, name, error.name, strna(error.message));
++        assert_se(sd_bus_error_has_name(&error, name));
++}
++
++static void test_lookup_errors(sd_bus *bus) {
++        expect_error(bus, bus_login_mgr, "GetSession", BUS_ERROR_NO_SUCH_SESSION, "s", "test-35-missing-session");
++        expect_error(bus, bus_login_mgr, "GetSessionByPID", SD_BUS_ERROR_INVALID_ARGS, "u", UINT32_MAX);
++        expect_error(bus, bus_login_mgr, "GetUser", BUS_ERROR_NO_SUCH_USER, "u", UINT32_C(2147483646));
++        expect_error(bus, bus_login_mgr, "GetUserByPID", SD_BUS_ERROR_INVALID_ARGS, "u", UINT32_MAX);
++        expect_error(bus, bus_login_mgr, "GetSeat", BUS_ERROR_NO_SUCH_SEAT, "s", "seat-test-35-missing");
++        expect_error(bus, bus_login_mgr, "GetSessionByPID", BUS_ERROR_NO_SESSION_FOR_PID, "u", (uint32_t) getpid());
++        expect_error(bus, bus_login_mgr, "GetUserByPID", BUS_ERROR_NO_USER_FOR_PID, "u", (uint32_t) getpid());
++
++        FOREACH_STRING(method, "PowerOffWithFlags", "RebootWithFlags", "HaltWithFlags", "SuspendWithFlags",
++                       "HibernateWithFlags", "HybridSleepWithFlags", "SuspendThenHibernateWithFlags")
++                expect_error(bus, bus_login_mgr, method, SD_BUS_ERROR_INVALID_ARGS, "t", UINT64_C(1) << 63);
++}
++
++static int take_inhibitor(sd_bus *bus, const char *what, const char *mode) {
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        int fd;
++
++        assert_se(bus_call_method(bus, bus_login_mgr, "Inhibit", NULL, &reply, "ssss",
++                                  what, "test-35-inhibitor", "verify FD lifetime", mode) >= 0);
++        assert_se(sd_bus_message_read(reply, "h", &fd) > 0);
++        fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
++        assert_se(fd >= 0);
++        return fd;
++}
++
++static void wait_inhibitor_count(sd_bus *bus, uint64_t expected) {
++        usec_t until = now(CLOCK_MONOTONIC) + TEST_TIMEOUT;
++
++        while (get_u64(bus, bus_login_mgr, "NCurrentInhibitors") != expected) {
++                assert_se(now(CLOCK_MONOTONIC) < until);
++                usleep(100 * USEC_PER_MSEC);
++        }
++}
++
++static void check_inhibitor(sd_bus *bus, const char *expected_what, const char *expected_mode) {
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        const char *what, *who, *why, *mode;
++        uint32_t uid, pid;
++        unsigned found = 0;
++        int r;
++
++        assert_se(bus_call_method(bus, bus_login_mgr, "ListInhibitors", NULL, &reply, NULL) >= 0);
++        assert_se(sd_bus_message_enter_container(reply, 'a', "(ssssuu)") > 0);
++        while ((r = sd_bus_message_read(reply, "(ssssuu)", &what, &who, &why, &mode, &uid, &pid)) > 0) {
++                if (!streq(who, "test-35-inhibitor") || pid != (uint32_t) getpid())
++                        continue;
++                assert_se(streq(what, expected_what));
++                assert_se(streq(mode, expected_mode));
++                assert_se(streq(why, "verify FD lifetime"));
++                assert_se(uid == getuid());
++                found++;
++        }
++        assert_se(r == 0);
++        assert_se(found == 1);
++}
++
++static void test_inhibitors(void) {
++        _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
++        _cleanup_free_ char *initial_block = NULL, *initial_delay = NULL;
++        uint64_t baseline;
++
++        assert_se(sd_bus_open_system(&bus) >= 0);
++        test_lookup_errors(bus);
++        baseline = get_u64(bus, bus_login_mgr, "NCurrentInhibitors");
++        assert_se(get_u64(bus, bus_login_mgr, "InhibitorsMax") == baseline + 2);
++        assert_se(bus_get_property_string(bus, bus_login_mgr, "BlockInhibited", NULL, &initial_block) >= 0);
++        assert_se(bus_get_property_string(bus, bus_login_mgr, "DelayInhibited", NULL, &initial_delay) >= 0);
++
++        FOREACH_STRING(what, "shutdown", "sleep", "idle", "handle-power-key", "handle-suspend-key",
++                       "handle-hibernate-key", "handle-lid-switch", "handle-reboot-key") {
++                _cleanup_free_ char *blocked = NULL;
++                _cleanup_close_ int fd = take_inhibitor(bus, what, "block");
++
++                log_info("Checking block inhibitor: %s", what);
++                wait_inhibitor_count(bus, baseline + 1);
++                check_inhibitor(bus, what, "block");
++                assert_se(bus_get_property_string(bus, bus_login_mgr, "BlockInhibited", NULL, &blocked) >= 0);
++                assert_se(strstr(blocked, what));
++                fd = safe_close(fd);
++                wait_inhibitor_count(bus, baseline);
++                check_string(bus, bus_login_mgr, "BlockInhibited", initial_block);
++        }
++
++        FOREACH_STRING(what, "shutdown", "sleep", "shutdown:sleep") {
++                _cleanup_free_ char *delayed = NULL;
++                _cleanup_close_ int fd = take_inhibitor(bus, what, "delay");
++
++                log_info("Checking delay inhibitor: %s", what);
++                wait_inhibitor_count(bus, baseline + 1);
++                check_inhibitor(bus, what, "delay");
++                assert_se(bus_get_property_string(bus, bus_login_mgr, "DelayInhibited", NULL, &delayed) >= 0);
++                assert_se(strstr(delayed, what));
++                fd = safe_close(fd);
++                wait_inhibitor_count(bus, baseline);
++                check_string(bus, bus_login_mgr, "DelayInhibited", initial_delay);
++        }
++
++        FOREACH_STRING(what, "", "unknown", "shutdown:unknown")
++                expect_error(bus, bus_login_mgr, "Inhibit", SD_BUS_ERROR_INVALID_ARGS, "ssss", what, "test", "test", "block");
++        FOREACH_STRING(mode, "", "unknown")
++                expect_error(bus, bus_login_mgr, "Inhibit", SD_BUS_ERROR_INVALID_ARGS, "ssss", "shutdown", "test", "test", mode);
++        FOREACH_STRING(what, "idle", "handle-power-key", "handle-suspend-key", "handle-reboot-key",
++                       "handle-hibernate-key", "handle-lid-switch", "sleep:idle")
++                expect_error(bus, bus_login_mgr, "Inhibit", SD_BUS_ERROR_INVALID_ARGS, "ssss", what, "test", "test", "delay");
++
++        log_info("Checking duplicate FDs keep the inhibitor alive until the last close");
++        _cleanup_close_ int fd = take_inhibitor(bus, "shutdown", "block");
++        _cleanup_close_ int copy = fcntl(fd, F_DUPFD_CLOEXEC, 3);
++        assert_se(copy >= 0);
++        fd = safe_close(fd);
++        wait_inhibitor_count(bus, baseline + 1);
++        check_inhibitor(bus, "shutdown", "block");
++
++        log_info("Checking InhibitorsMax rejects N+1 and permits creation after release");
++        _cleanup_close_ int second = take_inhibitor(bus, "sleep", "delay");
++        wait_inhibitor_count(bus, baseline + 2);
++        expect_error(bus, bus_login_mgr, "Inhibit", SD_BUS_ERROR_LIMITS_EXCEEDED, "ssss", "idle", "test", "test", "block");
++        assert_se(get_u64(bus, bus_login_mgr, "NCurrentInhibitors") == baseline + 2);
++        second = safe_close(second);
++        wait_inhibitor_count(bus, baseline + 1);
++        second = take_inhibitor(bus, "sleep", "delay");
++        second = safe_close(second);
++        copy = safe_close(copy);
++        wait_inhibitor_count(bus, baseline);
++        check_string(bus, bus_login_mgr, "BlockInhibited", initial_block);
++        check_string(bus, bus_login_mgr, "DelayInhibited", initial_delay);
++}
++
+@@ -430,2 +573,6 @@ int main(int argc, char *argv[]) {
+-        assert_se(streq(argv[1], "sessions"));
+-        test_sessions(uid);
++        if (streq(argv[1], "sessions"))
++                test_sessions(uid);
++        else if (streq(argv[1], "inhibitors"))
++                test_inhibitors();
++        else
++                assert_not_reached();
+--- a/test/units/testsuite-35-coverage.sh
++++ b/test/units/testsuite-35-coverage.sh
+@@ -50,0 +51,12 @@ testcase_extended_dbus_sessions() {
++
++testcase_extended_inhibitors() {
++    local baseline
++
++    logind_test_setup
++    baseline=$(logind_test_property NCurrentInhibitors)
++    baseline=${baseline#t }
++    echo "InhibitorsMax=$((baseline + 2))" >>/run/systemd/logind.conf.d/99-integration-coverage.conf
++    systemctl restart systemd-logind.service
++    timeout 120 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration inhibitors "$(id -u logind-bus-test)"
++    assert_eq "$(logind_test_property NCurrentInhibitors)" "t $baseline"
++}

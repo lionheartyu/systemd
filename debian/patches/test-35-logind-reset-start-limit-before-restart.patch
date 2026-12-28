@@ -1,0 +1,44 @@
+Description: Avoid logind start-rate-limit interference in TEST-35
+ Clear the systemd service start counter before each intentional logind restart
+ in the added integration cases. Bound cleanup's D-Bus cancellation attempt and
+ skip it when logind is unavailable, so a failed daemon does not stall cleanup.
+Author: dongshengyuan <dongshengyuan@uniontech.com>
+Forwarded: no
+Last-Update: 2026-12-21
+--- a/test/units/testsuite-35-coverage.sh
++++ b/test/units/testsuite-35-coverage.sh
+@@ -9,0 +10,5 @@ logind_test_property() {
++logind_test_restart() {
++    systemctl reset-failed systemd-logind.service
++    systemctl restart systemd-logind.service
++}
++
+@@ -12 +17,3 @@ logind_test_cleanup() (
+-    busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CancelScheduledShutdown
++    if systemctl is-active --quiet systemd-logind.service; then
++        timeout 5 busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CancelScheduledShutdown
++    fi
+@@ -18 +25 @@ logind_test_cleanup() (
+-    systemctl restart systemd-logind.service
++    logind_test_restart
+@@ -36 +43 @@ EOF
+-    systemctl restart systemd-logind.service
++    logind_test_restart
+@@ -46 +53 @@ testcase_extended_dbus_sessions() {
+-    systemctl restart systemd-logind.service
++    logind_test_restart
+@@ -60 +67 @@ testcase_extended_inhibitors() {
+-    systemctl restart systemd-logind.service
++    logind_test_restart
+@@ -94 +101 @@ EOF
+-        systemctl restart systemd-logind.service
++        logind_test_restart
+@@ -131 +138 @@ EOF
+-    systemctl restart systemd-logind.service
++    logind_test_restart
+@@ -148 +155 @@ EOF
+-    systemctl restart systemd-logind.service
++    logind_test_restart
+@@ -241 +248 @@ EOF
+-    systemctl restart systemd-logind.service
++    logind_test_restart

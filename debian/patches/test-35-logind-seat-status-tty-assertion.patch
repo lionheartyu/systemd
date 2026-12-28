@@ -1,0 +1,10 @@
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -1609 +1609,4 @@ static void test_seats(uid_t uid, dev_t
+-        check_contains(cli, "tty3");
++        free(cli);
++        /* seat-status lists the sessions, while show-session exposes session properties. */
++        cli = capture_loginctl("--all", "show-session", sessions[0].id);
++        check_contains(cli, "TTY=tty3");

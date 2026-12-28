@@ -1,0 +1,127 @@
+Description: Add regression test cases for logind state and boot-loader paths
+
+Cover boot-loader entry layout handling, failed scheduled power actions,
+and explicit KillExcludeUsers assignments in TEST-35.
+Forwarded: no
+Last-Update: 2026-12-23
+
+Index: systemd/test/units/testsuite-35-coverage.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-35-coverage.sh
++++ systemd/test/units/testsuite-35-coverage.sh
+@@ -217,7 +217,114 @@
+     timeout 90 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration schedule "$(id -u logind-bus-test)"
+     test ! -e /run/systemd/shutdown/scheduled
+ }
+-
++
++testcase_extended_boot_loader_entry() {
++    local dropin=/run/systemd/system/systemd-logind.service.d/99-test-35-boot-loader-entry.conf
++
++    logind_test_setup
++    rm -rf /run/boot-loader-entries
++    mkdir -p /run/boot-loader-entries/loader/entries
++    cat >/run/boot-loader-entries/loader/entries/test-entry.conf <<'EOF'
++title TEST-35 boot loader entry
++linux /vmlinuz
++EOF
++    mkdir -p "${dropin%/*}"
++    cat >"$dropin" <<'EOF'
++[Service]
++Environment=SYSTEMD_REBOOT_TO_BOOT_LOADER_ENTRY=1
++EOF
++    trap boot_loader_entry_cleanup EXIT
++    systemctl daemon-reload
++    logind_test_restart
++
++    busctl call org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager SetRebootToBootLoaderEntry s test-entry
++    assert_eq "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager RebootToBootLoaderEntry)" 's "test-entry"'
++}
++
++boot_loader_entry_cleanup() (
++    set +e
++    rm -rf /run/boot-loader-entries
++    rm -f /run/systemd/reboot-to-boot-loader-entry /run/systemd/reboot-boot-to-loader-entry
++    rm -f /run/systemd/system/systemd-logind.service.d/99-test-35-boot-loader-entry.conf
++    systemctl daemon-reload
++    logind_test_cleanup
++    return 0
++)
++
++testcase_extended_boot_loader_entries_unsupported_layout() {
++    logind_test_setup
++    rm -rf /run/boot-loader-entries
++    mkdir -p /run/boot-loader-entries/loader-target/entries
++    ln -s loader-target /run/boot-loader-entries/loader
++    trap boot_loader_entries_cleanup EXIT
++    logind_test_restart
++
++    # A symlinked loader directory is rejected by bootspec, but this must not
++    # make the Manager's other properties (or BootLoaderEntries itself) fail.
++    assert_eq "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager BootLoaderEntries)" 'as 0'
++    busctl call org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.DBus.Properties GetAll s org.freedesktop.login1.Manager >/dev/null
++}
++
++boot_loader_entries_cleanup() (
++    set +e
++    rm -rf /run/boot-loader-entries
++    logind_test_cleanup
++    return 0
++)
++
++testcase_extended_schedule_survives_failed_action() {
++    local masked=/run/systemd/system/poweroff.target
++
++    logind_test_setup
++    test ! -e "$masked" && test ! -L "$masked"
++    trap schedule_failed_action_cleanup EXIT
++
++    # Schedule a valid future action first, then make the immediate action
++    # fail at StartUnit. The pending schedule must remain intact.
++    busctl call org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager ScheduleShutdown st poweroff "$(date -d '+10 minutes' '+%s000000')"
++    assert_in 'poweroff' "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager ScheduledShutdown)"
++    ln -s /dev/null "$masked"
++    systemctl daemon-reload
++    if busctl call org.freedesktop.login1 /org/freedesktop/login1 \
++            org.freedesktop.login1.Manager PowerOff b false; then
++        echo 'PowerOff unexpectedly succeeded with a masked target' >&2
++        return 1
++    fi
++    assert_in 'poweroff' "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager ScheduledShutdown)"
++}
++
++schedule_failed_action_cleanup() (
++    set +e
++    timeout 5 busctl call org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager CancelScheduledShutdown >/dev/null 2>&1
++    rm -f /run/systemd/system/poweroff.target
++    systemctl daemon-reload
++    logind_test_cleanup
++    return 0
++)
++
++testcase_extended_empty_kill_exclude_users() {
++    logind_test_setup
++    echo 'KillExcludeUsers=' >>/run/systemd/logind.conf.d/99-integration-coverage.conf
++    logind_test_restart
++
++    # An unset option keeps the historical root default; an explicit empty
++    # assignment means that no user is excluded.
++    assert_eq "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager KillExcludeUsers)" 'as 0'
++    echo 'KillExcludeUsers=root' >>/run/systemd/logind.conf.d/99-integration-coverage.conf
++    logind_test_restart
++    assert_eq "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
++        org.freedesktop.login1.Manager KillExcludeUsers)" 'as 1 "root"'
++}
++
+ logind_schedule_cleanup() (
+     set +e
+     rm -f /run/systemd/system/systemd-logind.service.d/99-test-35-schedule.conf

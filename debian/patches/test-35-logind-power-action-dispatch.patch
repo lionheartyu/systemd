@@ -1,0 +1,261 @@
+Description: Test logind power dispatch and inhibitor delays in an isolated unit graph
+ Replace action targets in the disposable guest with checked marker-only graphs,
+ mask final action services, and verify real D-Bus dispatch, prepare signals,
+ metadata, concurrent-request refusal, block locks from another UID, delay release
+ and timeout. Unsupported sleep operations are explicitly skipped.
+ This tests logind dispatch, not physical power transitions or resume hardware.
+Author: dongshengyuan <dongshengyuan@uniontech.com>
+Forwarded: no
+Last-Update: 2026-12-21
+--- a/src/login/test-logind-integration.c
++++ b/src/login/test-logind-integration.c
+@@ -16,0 +17 @@
++#include "capability-util.h"
+@@ -19,0 +21 @@
++#include "login-util.h"
+@@ -616,0 +619,141 @@ static void test_runtime(uid_t uid) {
++typedef struct PrepareSignals {
++        unsigned started;
++        unsigned finished;
++        unsigned metadata_started;
++        unsigned metadata_finished;
++        const char *target;
++} PrepareSignals;
++
++static int prepare_signal(sd_bus_message *message, void *userdata, sd_bus_error *error) {
++        PrepareSignals *state = ASSERT_PTR(userdata);
++        int active;
++
++        assert_se(sd_bus_message_read(message, "b", &active) > 0);
++        if (streq(sd_bus_message_get_member(message), "PrepareForShutdownWithMetadata")) {
++                const char *key, *type;
++
++                assert_se(sd_bus_message_enter_container(message, 'a', "{sv}") > 0);
++                assert_se(sd_bus_message_enter_container(message, 'e', "sv") > 0);
++                assert_se(sd_bus_message_read(message, "s", &key) > 0);
++                assert_se(streq(key, "type"));
++                assert_se(sd_bus_message_enter_container(message, 'v', "s") > 0);
++                assert_se(sd_bus_message_read(message, "s", &type) > 0);
++                assert_se(streq(type, state->target));
++                if (active)
++                        state->metadata_started++;
++                else
++                        state->metadata_finished++;
++        } else if (active)
++                state->started++;
++        else
++                state->finished++;
++        return 0;
++}
++
++static pid_t spawn_inhibitor(uid_t uid, const char *what, int *ret_release) {
++        const struct passwd *pw;
++        int ready[2], release[2];
++        pid_t child, parent = getpid();
++        char c;
++
++        assert_se(pw = getpwuid(uid));
++        assert_se(pipe2(ready, O_CLOEXEC) >= 0);
++        assert_se(pipe2(release, O_CLOEXEC) >= 0);
++        child = fork();
++        assert_se(child >= 0);
++        if (child == 0) {
++                _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
++                _cleanup_close_ int fd = -EBADF;
++
++                safe_close(ready[0]);
++                safe_close(release[1]);
++                /* A different UID is necessary: logind deliberately ignores the caller's own block locks.
++                 * Retain only the capability needed for acquisition, avoiding dependence on polkit defaults. */
++                assert_se(drop_privileges(uid, pw->pw_gid, UINT64_C(1) << CAP_SYS_BOOT) >= 0);
++                assert_se(prctl(PR_SET_PDEATHSIG, SIGKILL) >= 0);
++                assert_se(getppid() == parent);
++                assert_se(sd_bus_open_system(&bus) >= 0);
++                fd = take_inhibitor(bus, what, "block");
++                assert_se(write(ready[1], "1", 1) == 1);
++                safe_close(ready[1]);
++                assert_se(read(release[0], &c, 1) == 0);
++                safe_close(release[0]);
++                fd = safe_close(fd);
++                _exit(EXIT_SUCCESS);
++        }
++        safe_close(ready[1]);
++        safe_close(release[0]);
++        assert_se(read(ready[0], &c, 1) == 1);
++        safe_close(ready[0]);
++        *ret_release = release[1];
++        return child;
++}
++
++static void test_power(uid_t uid, const char *method, const char *target, bool expire) {
++        _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
++        _cleanup_(sd_bus_slot_unrefp) sd_bus_slot *slot = NULL, *metadata = NULL;
++        _cleanup_free_ char *marker = strjoin("/run/test-35-actions/", target);
++        _cleanup_close_ int delay = -EBADF, release = -EBADF;
++        bool shutdown = STR_IN_SET(target, "poweroff", "reboot", "halt");
++        const char *what = shutdown ? "shutdown" : "sleep";
++        const char *property = shutdown ? "PreparingForShutdown" : "PreparingForSleep";
++        PrepareSignals signals = { .target = target };
++        usec_t before, until;
++
++        assert_se(access("/run/systemd/test-logind-action-sandbox", F_OK) >= 0);
++        assert_se(marker);
++        assert_se(access(marker, F_OK) < 0 && errno == ENOENT);
++        assert_se(sd_bus_open_system(&bus) >= 0);
++        assert_se(bus_match_signal(bus, &slot, bus_login_mgr, shutdown ? "PrepareForShutdown" : "PrepareForSleep", prepare_signal, &signals) >= 0);
++        if (shutdown)
++                assert_se(bus_match_signal(bus, &metadata, bus_login_mgr, "PrepareForShutdownWithMetadata", prepare_signal, &signals) >= 0);
++        check_bool(bus, bus_login_mgr, property, false);
++
++        if (endswith(method, "WithFlags")) {
++                pid_t child = spawn_inhibitor(uid, what, &release);
++                int status;
++
++                expect_error(bus, bus_login_mgr, method, SD_BUS_ERROR_ACCESS_DENIED, "t", (uint64_t) SD_LOGIND_ROOT_CHECK_INHIBITORS);
++                check_bool(bus, bus_login_mgr, property, false);
++                assert_se(access(marker, F_OK) < 0 && errno == ENOENT);
++                uint64_t count = get_u64(bus, bus_login_mgr, "NCurrentInhibitors");
++                release = safe_close(release);
++                assert_se(waitpid(child, &status, 0) == child);
++                assert_se(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
++                wait_inhibitor_count(bus, count - 1);
++        }
++
++        delay = take_inhibitor(bus, what, "delay");
++        before = now(CLOCK_MONOTONIC);
++        if (endswith(method, "WithFlags"))
++                assert_se(bus_call_method(bus, bus_login_mgr, method, NULL, NULL, "t", UINT64_C(0)) >= 0);
++        else
++                assert_se(bus_call_method(bus, bus_login_mgr, method, NULL, NULL, "b", false) >= 0);
++        wait_count(bus, &signals.started, 1);
++        if (shutdown)
++                wait_count(bus, &signals.metadata_started, 1);
++        check_bool(bus, bus_login_mgr, property, true);
++        assert_se(access(marker, F_OK) < 0 && errno == ENOENT);
++        if (endswith(method, "WithFlags"))
++                expect_error(bus, bus_login_mgr, method, BUS_ERROR_OPERATION_IN_PROGRESS, "t", UINT64_C(0));
++        else
++                expect_error(bus, bus_login_mgr, method, BUS_ERROR_OPERATION_IN_PROGRESS, "b", false);
++        expect_error(bus, bus_login_mgr, "Inhibit", BUS_ERROR_OPERATION_IN_PROGRESS,
++                     "ssss", what, "test", "test", "delay");
++        if (!expire)
++                delay = safe_close(delay);
++        until = now(CLOCK_MONOTONIC) + TEST_TIMEOUT;
++        while (access(marker, F_OK) < 0) {
++                assert_se(errno == ENOENT);
++                assert_se(now(CLOCK_MONOTONIC) < until);
++                usleep(100 * USEC_PER_MSEC);
++        }
++        if (expire)
++                assert_se(now(CLOCK_MONOTONIC) - before >= 5 * USEC_PER_SEC);
++        wait_count(bus, &signals.finished, 1);
++        if (shutdown)
++                wait_count(bus, &signals.metadata_finished, 1);
++        check_bool(bus, bus_login_mgr, property, false);
++        log_info("Verified %s target dispatch, prepare signals and delay-%s", method, expire ? "timeout" : "release");
++}
++
+@@ -692 +835 @@ int main(int argc, char *argv[]) {
+-        assert_se(argc == 3);
++        assert_se(argc >= 3);
+@@ -702,0 +846,4 @@ int main(int argc, char *argv[]) {
++        else if (STR_IN_SET(argv[1], "power", "power-timeout")) {
++                assert_se(argc == 5);
++                test_power(uid, argv[3], argv[4], streq(argv[1], "power-timeout"));
++        }
+--- a/test/units/testsuite-35-coverage.sh
++++ b/test/units/testsuite-35-coverage.sh
+@@ -168,0 +169,93 @@ testcase_extended_schedule() {
++
++logind_action_cleanup() (
++    set +e
++    local target
++
++    rm -f /run/systemd/test-logind-action-sandbox
++    for target in poweroff reboot halt suspend hibernate hybrid-sleep suspend-then-hibernate; do
++        systemctl stop "$target.target" "test-35-action@$target.service"
++        rm -f "/run/systemd/system/$target.target" "/run/systemd/system/systemd-$target.service"
++    done
++    rm -f /run/systemd/system/test-35-action@.service
++    rm -rf /run/test-35-actions
++    systemctl daemon-reload
++    logind_test_cleanup
++    return 0
++)
++
++testcase_extended_power_dispatch() {
++    local target method capability uid
++    local targets=(poweroff reboot halt suspend hibernate hybrid-sleep suspend-then-hibernate)
++    local methods=(PowerOff Reboot Halt Suspend Hibernate HybridSleep SuspendThenHibernate)
++
++    logind_test_setup
++    if systemd-detect-virt --quiet --container; then
++        echo 'SKIP: power dispatch requires the QEMU guest'
++        return
++    fi
++    uid=$(id -u logind-bus-test)
++    # Preflight every path before creating overrides, so cleanup never removes an existing override.
++    for target in "${targets[@]}"; do
++        test ! -e "/run/systemd/system/$target.target"
++        test ! -L "/run/systemd/system/$target.target"
++        test ! -e "/run/systemd/system/systemd-$target.service"
++        test ! -L "/run/systemd/system/systemd-$target.service"
++    done
++    test ! -e /run/systemd/system/test-35-action@.service
++    test ! -e /run/test-35-actions
++    trap logind_action_cleanup EXIT
++    mkdir /run/test-35-actions
++    for target in "${targets[@]}"; do
++        cat >"/run/systemd/system/$target.target" <<EOF
++[Unit]
++Description=TEST-35 isolated $target dispatch
++DefaultDependencies=no
++Requires=test-35-action@$target.service
++After=test-35-action@$target.service
++AssertPathExists=/run/systemd/test-logind-action-sandbox
++EOF
++        # Additional protection: none of the installed final action services can run during this case.
++        ln -s /dev/null "/run/systemd/system/systemd-$target.service"
++    done
++    cat >/run/systemd/system/test-35-action@.service <<'EOF'
++[Unit]
++DefaultDependencies=no
++AssertPathExists=/run/systemd/test-logind-action-sandbox
++[Service]
++Type=oneshot
++ExecStart=touch /run/test-35-actions/%i
++RemainAfterExit=yes
++EOF
++    echo 'InhibitDelayMaxSec=5s' >>/run/systemd/logind.conf.d/99-integration-coverage.conf
++    systemctl daemon-reload
++    # Check the effective graph, including any installed .wants links and drop-ins, before any action call.
++    for target in "${targets[@]}"; do
++        assert_eq "$(systemctl show "$target.target" -p Requires --value)" "test-35-action@$target.service"
++        assert_eq "$(systemctl show "$target.target" -p Wants --value)" ''
++        assert_eq "$(systemctl show "$target.target" -p Conflicts --value)" ''
++        assert_eq "$(systemctl show "$target.target" -p DefaultDependencies --value)" no
++        assert_eq "$(systemctl show "$target.target" -p JobTimeoutAction --value)" none
++        assert_eq "$(systemctl show "systemd-$target.service" -p LoadState --value)" masked
++    done
++    touch /run/systemd/test-logind-action-sandbox
++    systemctl restart systemd-logind.service
++    for i in "${!targets[@]}"; do
++        target=${targets[i]}
++        method=${methods[i]}
++        capability=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager "Can$method")
++        case "$capability" in
++            's "yes"') ;;
++            's "no"'|'s "na"')
++                echo "SKIP: $method positive dispatch is unsupported: $capability"
++                continue
++                ;;
++            *) echo "Unexpected root capability: $method $capability" >&2; return 1 ;;
++        esac
++        for method in "${methods[i]}" "${methods[i]}WithFlags"; do
++            timeout 45 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration power "$uid" "$method" "$target"
++            systemctl stop "$target.target" "test-35-action@$target.service"
++            rm "/run/test-35-actions/$target"
++        done
++    done
++    timeout 45 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration power-timeout "$uid" PowerOff poweroff
++}

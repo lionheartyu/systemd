@@ -1,0 +1,18 @@
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -623,6 +623,13 @@ static void check_hints(sd_bus *bus, Tes
+                 uint64_t cleared_stamp = get_u64(bus, &object, "IdleSinceHintMonotonic");
+                 assert_se(cleared_stamp >= cleared_before && cleared_stamp <= now(CLOCK_MONOTONIC));
+         }
++
++        /* User and manager idle state is true only when all sessions are idle. */
++        for (size_t i = 0; i < 2; i++) {
++                BusLocator object = session_locator(sessions + i);
++
++                assert_se(bus_call_method(bus, &object, "SetIdleHint", NULL, NULL, "b", true) >= 0);
++        }
+         check_bool(bus, &user, "IdleHint", true);
+         /* functional-coverage: F012 full F013 full F014 full */
+         /* functional-coverage: F168 full F169 full F170 full */

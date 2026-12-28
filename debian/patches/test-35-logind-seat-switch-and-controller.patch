@@ -1,0 +1,215 @@
+Description: Exercise logind seat switching, controller handoff and guarded device errors
+ Create two test-owned VT sessions in an otherwise empty seat and check real
+ activation, seat switching, controller ownership, state restoration and
+ selected device rejection paths. Refuse to terminate a seat with other sessions.
+Author: dongshengyuan <dongshengyuan@uniontech.com>
+Forwarded: no
+Last-Update: 2026-12-21
+--- a/src/login/test-logind-integration.c
++++ b/src/login/test-logind-integration.c
+@@ -5,0 +6 @@
++#include <linux/vt.h>
+@@ -8,0 +10 @@
++#include <sys/ioctl.h>
+@@ -156 +158 @@ static void spawn_leader(TestSession *s,
+-static int create_test_session(sd_bus *bus, TestSession *s, uid_t uid, bool use_pidfd, sd_bus_error *error) {
++static int create_test_session_full(sd_bus *bus, TestSession *s, uid_t uid, bool use_pidfd, unsigned vtnr, sd_bus_error *error) {
+@@ -160,0 +163 @@ static int create_test_session(sd_bus *b
++        char tty[STRLEN("tty") + DECIMAL_STR_MAX(unsigned)] = {};
+@@ -162,0 +166,2 @@ static int create_test_session(sd_bus *b
++        if (vtnr > 0)
++                xsprintf(tty, "tty%u", vtnr);
+@@ -168,2 +173,2 @@ static int create_test_session(sd_bus *b
+-                                    "test-logind-integration", "x11", "user", "test-desktop", "", 0U,
+-                                    "", ":35", true, "remote-test-user", "test.invalid", UINT64_C(0), 0);
++                                    "test-logind-integration", "x11", "user", "test-desktop", vtnr > 0 ? "seat0" : "", vtnr,
++                                    tty, ":35", vtnr == 0, "remote-test-user", "test.invalid", UINT64_C(0), 0);
+@@ -173,2 +178,2 @@ static int create_test_session(sd_bus *b
+-                                    "test-logind-integration", "x11", "user", "test-desktop", "", 0U,
+-                                    "", ":35", true, "remote-test-user", "test.invalid", 0);
++                                    "test-logind-integration", "x11", "user", "test-desktop", vtnr > 0 ? "seat0" : "", vtnr,
++                                    tty, ":35", vtnr == 0, "remote-test-user", "test.invalid", 0);
+@@ -180,2 +185,2 @@ static int create_test_session(sd_bus *b
+-        assert_se(isempty(seat));
+-        assert_se(vt == 0);
++        assert_se(streq(seat, vtnr > 0 ? "seat0" : ""));
++        assert_se(vt == vtnr);
+@@ -189,0 +195,4 @@ static int create_test_session(sd_bus *b
++static int create_test_session(sd_bus *bus, TestSession *s, uid_t uid, bool use_pidfd, sd_bus_error *error) {
++        return create_test_session_full(bus, s, uid, use_pidfd, 0, error);
++}
++
+@@ -759,0 +769,153 @@ static void test_power(uid_t uid, const
++static void wait_active(sd_bus *bus, const TestSession *active, const TestSession *inactive) {
++        BusLocator a = session_locator(active), b = session_locator(inactive);
++        const BusLocator seat = { bus_login_mgr->destination, "/org/freedesktop/login1/seat/seat0", "org.freedesktop.login1.Seat" };
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        const char *id, *path;
++        usec_t until = now(CLOCK_MONOTONIC) + TEST_TIMEOUT;
++        int value;
++
++        for (;;) {
++                assert_se(bus_get_property_trivial(bus, &a, "Active", NULL, 'b', &value) >= 0);
++                if (value)
++                        break;
++                assert_se(now(CLOCK_MONOTONIC) < until);
++                usleep(100 * USEC_PER_MSEC);
++        }
++        check_bool(bus, &b, "Active", false);
++        check_string(bus, &a, "State", "active");
++        check_string(bus, &b, "State", "online");
++        assert_se(bus_get_property(bus, &seat, "ActiveSession", NULL, &reply, "(so)") >= 0);
++        assert_se(sd_bus_message_read(reply, "(so)", &id, &path) > 0);
++        assert_se(streq(id, active->id));
++        assert_se(streq(path, active->path));
++}
++
++static void check_controller(sd_bus *bus, TestSession *s) {
++        _cleanup_(sd_bus_flush_close_unrefp) sd_bus *other = NULL;
++        _cleanup_close_ int fd = open("/dev/null", O_RDWR|O_CLOEXEC);
++        BusLocator object = session_locator(s);
++
++        assert_se(fd >= 0);
++        assert_se(sd_bus_open_system(&other) >= 0);
++        expect_error(bus, &object, "SetType", BUS_ERROR_NOT_IN_CONTROL, "s", "wayland");
++        expect_error(bus, &object, "SetDisplay", BUS_ERROR_NOT_IN_CONTROL, "s", ":36");
++        expect_error(bus, &object, "SetTTY", BUS_ERROR_NOT_IN_CONTROL, "h", fd);
++        expect_error(bus, &object, "ReleaseControl", BUS_ERROR_NOT_IN_CONTROL, NULL);
++        expect_error(bus, &object, "TakeDevice", BUS_ERROR_NOT_IN_CONTROL, "uu", 1U, 3U);
++        expect_error(bus, &object, "ReleaseDevice", BUS_ERROR_NOT_IN_CONTROL, "uu", 1U, 3U);
++        expect_error(bus, &object, "PauseDeviceComplete", BUS_ERROR_NOT_IN_CONTROL, "uu", 1U, 3U);
++        assert_se(bus_call_method(bus, &object, "TakeControl", NULL, NULL, "b", false) >= 0);
++        assert_se(bus_call_method(bus, &object, "TakeControl", NULL, NULL, "b", false) >= 0);
++        expect_error(other, &object, "TakeControl", "System.Error.EBUSY", "b", false);
++        expect_error(other, &object, "SetType", BUS_ERROR_NOT_IN_CONTROL, "s", "wayland");
++        expect_error(bus, &object, "SetType", SD_BUS_ERROR_INVALID_ARGS, "s", "invalid-type");
++        check_string(bus, &object, "Type", "x11");
++        FOREACH_STRING(type, "tty", "x11", "wayland", "mir", "web", "unspecified") {
++                assert_se(bus_call_method(bus, &object, "SetType", NULL, NULL, "s", type) >= 0);
++                check_string(bus, &object, "Type", type);
++        }
++        assert_se(bus_call_method(bus, &object, "SetType", NULL, NULL, "s", "tty") >= 0);
++        expect_error(bus, &object, "SetDisplay", SD_BUS_ERROR_NOT_SUPPORTED, "s", ":36");
++        expect_error(bus, &object, "SetIdleHint", SD_BUS_ERROR_NOT_SUPPORTED, "b", true);
++        assert_se(bus_call_method(bus, &object, "SetType", NULL, NULL, "s", "wayland") >= 0);
++        assert_se(bus_call_method(bus, &object, "SetDisplay", NULL, NULL, "s", ":36") >= 0);
++        check_string(bus, &object, "Display", ":36");
++        expect_error(bus, &object, "SetTTY", "System.Error.ENOTTY", "h", fd);
++        expect_error(bus, &object, "ReleaseDevice", BUS_ERROR_DEVICE_NOT_TAKEN, "uu", 1U, 3U);
++        expect_error(bus, &object, "PauseDeviceComplete", BUS_ERROR_DEVICE_NOT_TAKEN, "uu", 1U, 3U);
++        expect_error(bus, &object, "TakeDevice", SD_BUS_ERROR_INVALID_ARGS, "uu", UINT32_MAX, UINT32_MAX);
++        expect_error(bus, &object, "SetBrightness", SD_BUS_ERROR_NOT_SUPPORTED, "ssu", "block", "test", 1U);
++        expect_error(bus, &object, "SetBrightness", SD_BUS_ERROR_INVALID_ARGS, "ssu", "backlight", "../test", 1U);
++        expect_error(bus, &object, "Kill", SD_BUS_ERROR_INVALID_ARGS, "si", "invalid", SIGCONT);
++        expect_error(bus, &object, "Kill", SD_BUS_ERROR_INVALID_ARGS, "si", "leader", -1);
++        assert_se(bus_call_method(other, &object, "TakeControl", NULL, NULL, "b", true) >= 0);
++        expect_error(bus, &object, "ReleaseControl", BUS_ERROR_NOT_IN_CONTROL, NULL);
++        assert_se(bus_call_method(other, &object, "ReleaseControl", NULL, NULL, NULL) >= 0);
++        check_string(bus, &object, "Type", "x11");
++        /* Dropping the controller's connection also restores the original type. */
++        assert_se(bus_call_method(other, &object, "TakeControl", NULL, NULL, "b", false) >= 0);
++        assert_se(bus_call_method(other, &object, "SetType", NULL, NULL, "s", "wayland") >= 0);
++        other = sd_bus_flush_close_unref(other);
++        usec_t until = now(CLOCK_MONOTONIC) + TEST_TIMEOUT;
++        for (;;) {
++                _cleanup_free_ char *type = NULL;
++
++                assert_se(bus_get_property_string(bus, &object, "Type", NULL, &type) >= 0);
++                if (streq(type, "x11"))
++                        break;
++                assert_se(now(CLOCK_MONOTONIC) < until);
++                usleep(100 * USEC_PER_MSEC);
++        }
++}
++
++static void test_seats(uid_t uid) {
++        _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
++        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
++        _cleanup_close_ int console = open("/dev/tty0", O_RDWR|O_CLOEXEC|O_NOCTTY);
++        const BusLocator seat = { bus_login_mgr->destination, "/org/freedesktop/login1/seat/seat0", "org.freedesktop.login1.Seat" };
++        TestSession sessions[2] = { { .fifo = -EBADF }, { .fifo = -EBADF } };
++        sd_bus_slot *slots[2] = {};
++        struct vt_stat original;
++        const struct passwd *pw;
++        const char *id, *path;
++        unsigned found = 0;
++
++        assert_se(console >= 0);
++        assert_se(ioctl(console, VT_GETSTATE, &original) >= 0);
++        assert_se(pw = getpwuid(uid));
++        for (size_t i = 0; i < 2; i++)
++                spawn_leader(sessions + i, pw);
++        assert_se(sd_bus_open_system(&bus) >= 0);
++        for (size_t i = 0; i < 2; i++) {
++                assert_se(create_test_session_full(bus, sessions + i, uid, i > 0, 3 + i, NULL) >= 0);
++                assert_se(bus_match_signal(bus, slots + i, bus_login_mgr, "SessionRemoved", session_signal, sessions + i) >= 0);
++                BusLocator object = session_locator(sessions + i);
++                uint32_t vt;
++                check_bool(bus, &object, "Remote", false);
++                check_string(bus, &object, "TTY", i == 0 ? "tty3" : "tty4");
++                assert_se(bus_get_property_trivial(bus, &object, "VTNr", NULL, 'u', &vt) >= 0);
++                assert_se(vt == 3 + i);
++        }
++        check_string(bus, &seat, "Id", "seat0");
++        check_bool(bus, &seat, "CanTTY", true);
++        check_bool(bus, &seat, "CanMultiSession", true);
++        assert_se(bus_get_property(bus, &seat, "Sessions", NULL, &reply, "a(so)") >= 0);
++        assert_se(sd_bus_message_enter_container(reply, 'a', "(so)") > 0);
++        while (sd_bus_message_read(reply, "(so)", &id, &path) > 0)
++                for (size_t i = 0; i < 2; i++)
++                        if (streq(id, sessions[i].id)) {
++                                assert_se(streq(path, sessions[i].path));
++                                found |= 1U << i;
++                        }
++        assert_se(found == 3);
++
++        assert_se(bus_call_method(bus, bus_login_mgr, "ActivateSession", NULL, NULL, "s", sessions[0].id) >= 0);
++        wait_active(bus, sessions, sessions + 1);
++        assert_se(bus_call_method(bus, bus_login_mgr, "ActivateSessionOnSeat", NULL, NULL, "ss", sessions[1].id, "seat0") >= 0);
++        wait_active(bus, sessions + 1, sessions);
++        BusLocator object = session_locator(sessions);
++        assert_se(bus_call_method(bus, &object, "Activate", NULL, NULL, NULL) >= 0);
++        wait_active(bus, sessions, sessions + 1);
++        assert_se(bus_call_method(bus, &seat, "ActivateSession", NULL, NULL, "s", sessions[1].id) >= 0);
++        wait_active(bus, sessions + 1, sessions);
++        assert_se(bus_call_method(bus, &seat, "SwitchTo", NULL, NULL, "u", 3U) >= 0);
++        wait_active(bus, sessions, sessions + 1);
++        assert_se(bus_call_method(bus, &seat, "SwitchToNext", NULL, NULL, NULL) >= 0);
++        wait_active(bus, sessions + 1, sessions);
++        assert_se(bus_call_method(bus, &seat, "SwitchToPrevious", NULL, NULL, NULL) >= 0);
++        wait_active(bus, sessions, sessions + 1);
++        expect_error(bus, &seat, "SwitchTo", SD_BUS_ERROR_INVALID_ARGS, "u", 0U);
++        check_controller(bus, sessions);
++
++        /* Terminate through the Seat object, verifying both sessions and leaders disappear. */
++        assert_se(bus_call_method(bus, &seat, "Terminate", NULL, NULL, NULL) >= 0);
++        for (size_t i = 0; i < 2; i++) {
++                sessions[i].fifo = safe_close(sessions[i].fifo);
++                wait_session_removed(bus, sessions + i);
++                sd_bus_slot_unref(slots[i]);
++                free(sessions[i].id);
++                free(sessions[i].path);
++        }
++        assert_se(ioctl(console, VT_ACTIVATE, original.v_active) >= 0);
++}
++
+@@ -839,0 +1002,2 @@ int main(int argc, char *argv[]) {
++        else if (streq(argv[1], "seats"))
++                test_seats(uid);
+--- a/test/units/testsuite-35-coverage.sh
++++ b/test/units/testsuite-35-coverage.sh
+@@ -261,0 +262,14 @@ EOF
++
++testcase_extended_seat_switch() {
++    logind_test_setup
++    if [[ ! -c /dev/tty0 || ! -c /dev/tty3 || ! -c /dev/tty4 ]]; then
++        echo 'SKIP: two-VT switching requires tty0, tty3 and tty4'
++        return
++    fi
++    # Seat.Terminate ends every seat session, so only exercise it on an empty seat.
++    if [[ $(busctl get-property org.freedesktop.login1 /org/freedesktop/login1/seat/seat0 org.freedesktop.login1.Seat Sessions) != 'a(so) 0' ]]; then
++        echo 'SKIP: seat0 already has sessions'
++        return
++    fi
++    timeout 180 /usr/lib/systemd/tests/unit-tests/manual/test-logind-integration seats "$(id -u logind-bus-test)"
++}

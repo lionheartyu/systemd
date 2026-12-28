@@ -1,0 +1,32 @@
+Index: systemd/src/login/test-logind-integration.c
+===================================================================
+--- systemd.orig/src/login/test-logind-integration.c
++++ systemd/src/login/test-logind-integration.c
+@@ -34,0 +35 @@
++#include "virt.h"
+@@ -924 +925 @@ static void test_schedule(void) {
+-        int enabled;
++        int enabled, container;
+@@ -980 +980,0 @@ static void test_schedule(void) {
+-        /* functional-coverage: F007 full F098 full F099 full */
+@@ -981,0 +982,2 @@ static void test_schedule(void) {
++        /* functional-coverage: F007 partial F098 full F099 partial */
++        assert_se((container = detect_container()) >= 0);
+@@ -984,5 +986,8 @@ static void test_schedule(void) {
+-        assert_se(bus_call_method(bus, bus_login_mgr, "SetRebootParameter", NULL, NULL, "s", "test-35") >= 0);
+-        check_string(bus, bus_login_mgr, "RebootParameter", "test-35");
+-        assert_se(bus_call_method(bus, bus_login_mgr, "SetRebootParameter", NULL, NULL, "s", "") >= 0);
+-        check_string(bus, bus_login_mgr, "RebootParameter", "");
+-        /* functional-coverage: F008 full F100 full F101 full */
++        if (container > 0)
++                expect_error(bus, bus_login_mgr, "SetRebootParameter", SD_BUS_ERROR_NOT_SUPPORTED, "s", "test-35");
++        else {
++                assert_se(bus_call_method(bus, bus_login_mgr, "SetRebootParameter", NULL, NULL, "s", "test-35") >= 0);
++                check_string(bus, bus_login_mgr, "RebootParameter", "test-35");
++                assert_se(bus_call_method(bus, bus_login_mgr, "SetRebootParameter", NULL, NULL, "s", "") >= 0);
++                check_string(bus, bus_login_mgr, "RebootParameter", "");
++        }
+@@ -990 +995,2 @@ static void test_schedule(void) {
+-        assert_se(bus_call_method(bus, bus_login_mgr, "SetRebootParameter", NULL, NULL, "s", parameter) >= 0);
++        if (container == 0)
++                assert_se(bus_call_method(bus, bus_login_mgr, "SetRebootParameter", NULL, NULL, "s", parameter) >= 0);
