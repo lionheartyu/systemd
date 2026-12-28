@@ -1,0 +1,14 @@
+Fix logind non-EFI boot loader entry persistence path
+Index: systemd/src/login/logind-dbus.c
+===================================================================
+--- systemd.orig/src/login/logind-dbus.c
++++ systemd/src/login/logind-dbus.c
+@@ -3267,7 +3267,7 @@ static int method_set_reboot_to_boot_loa
+                         if (unlink("/run/systemd/reboot-to-boot-loader-entry") < 0 && errno != ENOENT)
+                                 return -errno;
+                 } else {
+-                        r = write_string_file_atomic_label("/run/systemd/reboot-boot-to-loader-entry", v);
++                        r = write_string_file_atomic_label("/run/systemd/reboot-to-boot-loader-entry", v);
+                         if (r < 0)
+                                 return r;
+                 }

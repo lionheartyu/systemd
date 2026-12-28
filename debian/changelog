@@ -1,3 +1,24 @@
+systemd (255.2-4deepin103) unstable; urgency=medium
+
+  * fix-logind-kill-session-leader-by-pidref.patch: Send Session.Kill and
+    KillSession "leader" signals through the recorded leader PID reference;
+    a session scope has no main process for KillUnit to signal.
+  * fix-logind-boot-loader-entry-path.patch: Write the selected non-EFI boot
+    loader entry to the runtime path read by the boot loader handoff.
+  * fix-logind-boot-loader-entries-property.patch: Return an empty
+    BootLoaderEntries list for unsupported layouts without failing Manager
+    property enumeration.
+  * fix-logind-preserve-scheduled-shutdown.patch: Keep an existing scheduled
+    shutdown when a separate immediate power action fails.
+  * fix-logind-empty-kill-exclude-users.patch: Preserve the distinction
+    between an unset KillExcludeUsers option and an explicit empty list in
+    parsing and D-Bus property readback.
+  * fix-core-namespace-skip-absent-optional-mount.patch: Return
+    MOUNT_SKIPPED when an optional namespace mount is absent, avoiding
+    a mount-state assertion and allowing polkit.service to start.
+
+ -- dongshengyuan <dongshengyuan@uniontech.com>  Mon, 28 Dec 2026 14:21:07 +0800
+
 systemd (255.2-4deepin102) unstable; urgency=medium
 
   * Integrate 28 open deepin-ci-robot backport PRs (#111, #128, #457-#460,

@@ -1,0 +1,20 @@
+Description: Skip absent optional namespace mounts with a valid mount state
+ apply_one_mount() returns MountEntryState values after the existing-mount
+ backport. The optional read-only/read-write path still returned zero for an
+ absent path, which means MOUNT_PENDING and trips apply_mounts()'s assertion.
+ Return MOUNT_SKIPPED, as the other optional mount paths do. This also lets
+ polkit.service start in the TEST-35 QEMU image when /proc/apm is absent.
+Author: dongshengyuan <dongshengyuan@uniontech.com>
+Forwarded: no
+
+--- a/src/core/namespace.c
++++ b/src/core/namespace.c
+@@ -1546,7 +1546,7 @@ static int apply_one_mount(
+         case MOUNT_NOEXEC:
+                 r = path_is_mount_point(mount_entry_path(m), root_directory, 0);
+                 if (r == -ENOENT && m->ignore)
+-                        return 0;
++                        return MOUNT_SKIPPED;
+                 if (r < 0)
+                         return log_debug_errno(r, "Failed to determine whether %s is already a mount point: %m",
+                                                mount_entry_path(m));

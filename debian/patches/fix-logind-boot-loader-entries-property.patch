@@ -1,0 +1,37 @@
+Keep BootLoaderEntries readable on unsupported boot layouts
+Index: systemd/src/login/logind-dbus.c
+===================================================================
+--- systemd.orig/src/login/logind-dbus.c
++++ systemd/src/login/logind-dbus.c
+@@ -3327,6 +3327,7 @@ static int property_get_boot_loader_entr
+ 
+         _cleanup_(boot_config_free) BootConfig config = BOOT_CONFIG_NULL;
+         Manager *m = ASSERT_PTR(userdata);
++        bool auto_only = true;
+         size_t i;
+         int r;
+ 
+@@ -3334,12 +3335,21 @@ static int property_get_boot_loader_entr
+         assert(reply);
+ 
+         r = boot_config_load_auto(&config, NULL, NULL);
+-        if (r < 0 && r != -ENOKEY) /* don't complain if there's no GPT found */
++        if (ERRNO_IS_NEG_RESOURCE(r))
+                 return r;
++        if (r < 0 && r != -ENOKEY) {
++                /* A malformed or unsupported boot layout must not make the
++                 * whole Manager property set unreadable. Keep entries reported
++                 * by the firmware loader below, if any. */
++                log_debug_errno(r, "Failed to load boot loader entries, ignoring: %m");
++                boot_config_free(&config);
++                config = (BootConfig) BOOT_CONFIG_NULL;
++                auto_only = false;
++        }
+ 
+         r = manager_read_efi_boot_loader_entries(m);
+         if (r >= 0)
+-                (void) boot_config_augment_from_loader(&config, m->efi_boot_loader_entries, /* auto_only= */ true);
++                (void) boot_config_augment_from_loader(&config, m->efi_boot_loader_entries, auto_only);
+ 
+         r = sd_bus_message_open_container(reply, 'a', "s");
+         if (r < 0)
