@@ -1,0 +1,42 @@
+Index: systemd/src/test/test-socket-util.c
+===================================================================
+--- systemd.orig/src/test/test-socket-util.c
++++ systemd/src/test/test-socket-util.c
+@@ -155,6 +155,37 @@ TEST(sockaddr_un_len) {
+         assert_se(SOCKADDR_UN_LEN(abstract) == offsetof(struct sockaddr_un, sun_path) + 1 + strlen(abstract.sun_path + 1));
+ }
+ 
++TEST(socket_address_equal_unix_length) {
++        SocketAddress a = {
++                .sockaddr.un.sun_family = AF_UNIX,
++                .size = offsetof(struct sockaddr_un, sun_path) + 3,
++                .type = SOCK_STREAM,
++        }, b = a;
++
++        memcpy(a.sockaddr.un.sun_path, "\0ab", 3);
++        memcpy(b.sockaddr.un.sun_path, "\0ab", 3);
++        assert_se(socket_address_equal(&a, &b));
++
++        /* Bytes outside the specified abstract address are not part of its identity. */
++        b.sockaddr.un.sun_path[3] = 'x';
++        assert_se(socket_address_equal(&a, &b));
++
++        b.sockaddr.un.sun_path[2] = 'c';
++        assert_se(!socket_address_equal(&a, &b));
++        b.sockaddr.un.sun_path[2] = 'b';
++
++        b.size++;
++        assert_se(!socket_address_equal(&a, &b));
++
++        a.size = b.size = offsetof(struct sockaddr_un, sun_path) + SUN_PATH_LEN;
++        memset(a.sockaddr.un.sun_path, 'a', SUN_PATH_LEN);
++        memset(b.sockaddr.un.sun_path, 'a', SUN_PATH_LEN);
++        a.sockaddr.un.sun_path[0] = b.sockaddr.un.sun_path[0] = 0;
++        assert_se(socket_address_equal(&a, &b));
++        b.sockaddr.un.sun_path[SUN_PATH_LEN - 1] = 'b';
++        assert_se(!socket_address_equal(&a, &b));
++}
++
+ TEST(in_addr_is_multicast) {
+         union in_addr_union a, b;
+         int f;

@@ -1,0 +1,22 @@
+Index: systemd/test/units/testsuite-04.journal-remote.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-04.journal-remote.sh
++++ systemd/test/units/testsuite-04.journal-remote.sh
+@@ -228,3 +228,17 @@ chmod -R g+rwX /run/systemd/journal-remo
+ systemctl restart systemd-journal-upload
+ timeout 10 bash -xec 'while [[ "$(systemctl show -P ActiveState systemd-journal-upload)" != failed ]]; do sleep 1; done'
+ (! systemctl status systemd-journal-upload)
++
++# Malformed export streams with oversized fields must terminate without looping.
++DOS_DIR="$(mktemp -d)"
++{ head -c $((5 * 1024 * 1024)) /dev/zero | tr '\0' 'A'; printf '\n'; } >"$DOS_DIR/no-separator.export"
++{ head -c $((5 * 1024 * 1024)) /dev/zero | tr '\0' 'A'; printf '=value\n'; } >"$DOS_DIR/long-field-name.export"
++for export_file in "$DOS_DIR"/no-separator.export "$DOS_DIR"/long-field-name.export; do
++    rm -f "$DOS_DIR"/*.journal
++    SYSTEMD_LOG_LEVEL=debug timeout 30 /usr/lib/systemd/systemd-journal-remote \
++        --split-mode=none --output="$DOS_DIR/dos.journal" "$export_file" >"$DOS_DIR/remote.log" 2>&1
++    grep -qF 'Ignoring invalid field: "AAAA' "$DOS_DIR/remote.log"
++    test -f "$DOS_DIR/dos.journal"
++    test "$(wc -c <"$DOS_DIR/remote.log")" -lt 16384
++done
++rm -rf "$DOS_DIR"

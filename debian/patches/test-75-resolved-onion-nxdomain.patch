@@ -1,0 +1,12 @@
+Index: systemd/test/units/testsuite-75.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-75.sh
++++ systemd/test/units/testsuite-75.sh
+@@ -326,6 +326,7 @@ FILTERED_NAMES=(
+     "0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa"
+     "hello.invalid"
+     "hello.alt"
++    "hello.onion"
+ )
+ 
+ for name in "${FILTERED_NAMES[@]}"; do

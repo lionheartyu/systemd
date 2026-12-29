@@ -1,0 +1,37 @@
+Index: systemd/src/resolve/test-resolved-manager.c
+===================================================================
+--- systemd.orig/src/resolve/test-resolved-manager.c
++++ systemd/src/resolve/test-resolved-manager.c
+@@ -4,10 +4,32 @@
+ 
+ #include "dns-def.h"
+ #include "fd-util.h"
++#include "resolved-conf.h"
+ #include "resolved-dns-packet.h"
++#include "resolved-dns-server.h"
+ #include "resolved-manager.h"
+ #include "tests.h"
+ 
++TEST(config_parse_fallback_dns) {
++        Manager manager = { .need_builtin_fallbacks = true };
++
++        assert_se(config_parse_dns_servers(NULL, "resolved.conf", 1, "Resolve", 1, "FallbackDNS",
++                                           DNS_SERVER_FALLBACK, "invalid", NULL, &manager) == 0);
++        assert_se(manager.need_builtin_fallbacks);
++        assert_se(!manager.fallback_dns_servers);
++
++        assert_se(config_parse_dns_servers(NULL, "resolved.conf", 2, "Resolve", 1, "FallbackDNS",
++                                           DNS_SERVER_FALLBACK, "192.0.2.1", NULL, &manager) == 0);
++        assert_se(!manager.need_builtin_fallbacks);
++        assert_se(manager.fallback_dns_servers);
++
++        manager.need_builtin_fallbacks = true;
++        assert_se(config_parse_dns_servers(NULL, "resolved.conf", 3, "Resolve", 1, "FallbackDNS",
++                                           DNS_SERVER_FALLBACK, "", NULL, &manager) == 0);
++        assert_se(!manager.need_builtin_fallbacks);
++        assert_se(!manager.fallback_dns_servers);
++}
++
+ /* ================================================================
+  * manager_recv()
+  * ================================================================ */

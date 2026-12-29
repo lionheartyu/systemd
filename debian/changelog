@@ -1,3 +1,27 @@
+systemd (255.2-4deepin106) unstable; urgency=medium
+
+  * Add regression tests for previously backported fixes:
+    - test-04-journal-remote-large-field.patch: Check that journal-remote
+      handles oversized malformed fields without looping or flooding logs.
+    - test-07-namespace-skip-absent-optional-path.patch: Check that services
+      start when optional read-only or read-write namespace paths are absent.
+    - test-72-sysupdate-reject-matchpattern-suffix.patch: Check that sysupdate
+      accepts a complete source match and rejects a filename with an extra
+      suffix, reporting no update candidate.
+    - test-75-resolved-onion-nxdomain.patch: Check that resolved returns
+      NXDOMAIN for a .onion name in TEST-75.
+    - test-data-fd-util-memfd-clone-cloexec.patch: Check that a cloned memfd
+      has FD_CLOEXEC and retains its contents.
+    - test-resolved-preserve-fallback-dns-on-invalid-config.patch: Check that
+      an invalid FallbackDNS= preserves built-in fallback servers, while a
+      valid or empty value updates the fallback state.
+    - test-socket-util-unix-address-length.patch: Check Unix socket address
+      comparisons for abstract names, explicit lengths and boundary bytes.
+    - test-sysusers-reject-invalid-shell-credential.patch: Check that an
+      invalid passwd.shell credential is rejected without creating a user.
+
+ -- dongshengyuan <dongshengyuan@uniontech.com>  Tue, 29 Dec 2026 20:05:41 +0800
+
 systemd (255.2-4deepin105) unstable; urgency=medium
 
   * fix-bsod-continuous-journal-updates.patch: Keep watching journal entries

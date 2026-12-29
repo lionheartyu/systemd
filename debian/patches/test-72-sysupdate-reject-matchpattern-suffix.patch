@@ -1,0 +1,35 @@
+Index: systemd/test/units/testsuite-72.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-72.sh
++++ systemd/test/units/testsuite-72.sh
+@@ -275,4 +275,30 @@ done
+ 
+ rm -r /var/tmp/72-{dirs,defs,source,xbootldr,esp}
+ 
++# A source name must match the complete pattern, not merely its prefix.
++mkdir -p /var/tmp/72-source /var/tmp/72-defs /var/tmp/72-dirs
++touch /var/tmp/72-source/part1-v2.raw /var/tmp/72-source/part1-v2.raw.tar
++cat >/var/tmp/72-defs/01-suffix.conf <<EOF
++[Source]
++Type=regular-file
++Path=/var/tmp/72-source
++MatchPattern=part1-@v.raw
++
++[Target]
++Type=regular-file
++Path=/var/tmp/72-dirs
++MatchPattern=part1-@v.raw
++EOF
++candidate="$("$SYSUPDATE" --definitions=/var/tmp/72-defs --verify=no check-new)"
++test "$candidate" = v2
++rm /var/tmp/72-source/part1-v2.raw
++if SYSTEMD_LOG_LEVEL=debug "$SYSUPDATE" --definitions=/var/tmp/72-defs --verify=no check-new \
++        >/var/tmp/72-source/no-candidate.out 2>/var/tmp/72-source/no-candidate.err; then
++    echo "Unexpected update candidate from suffix-only source" >&2
++    exit 1
++fi
++test ! -s /var/tmp/72-source/no-candidate.out
++grep -qF 'No candidate found.' /var/tmp/72-source/no-candidate.err
++rm -r /var/tmp/72-{defs,source,dirs}
++
+ touch /testok

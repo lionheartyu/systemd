@@ -556,3 +556,11 @@ test-74-use-kernel-console-keymap.patch
 test-74-modules-load-avoid-busy-loop.patch
 fix-bsod-continuous-journal-updates.patch
 test-07-pid1-check-cpu-scheduling-with-chrt.patch
+test-75-resolved-onion-nxdomain.patch
+test-sysusers-reject-invalid-shell-credential.patch
+test-04-journal-remote-large-field.patch
+test-resolved-preserve-fallback-dns-on-invalid-config.patch
+test-data-fd-util-memfd-clone-cloexec.patch
+test-socket-util-unix-address-length.patch
+test-72-sysupdate-reject-matchpattern-suffix.patch
+test-07-namespace-skip-absent-optional-path.patch

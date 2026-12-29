@@ -1,0 +1,23 @@
+Index: systemd/src/test/test-data-fd-util.c
+===================================================================
+--- systemd.orig/src/test/test-data-fd-util.c
++++ systemd/src/test/test-data-fd-util.c
+@@ -145,4 +145,18 @@ TEST(copy_data_fd) {
+         assert_se(read(fd2, &j, sizeof(j)) == 0);
+ }
+ 
++TEST(memfd_clone_fd_cloexec) {
++        _cleanup_close_ int source = -EBADF, clone = -EBADF;
++        char buffer[sizeof("hello")];
++
++        source = acquire_data_fd("hello", sizeof("hello"), 0);
++        assert_se(source >= 0);
++
++        clone = memfd_clone_fd(source, "cloexec-test", O_RDWR);
++        assert_se(clone >= 0);
++        assert_se(fcntl(clone, F_GETFD) & FD_CLOEXEC);
++        assert_se(read(clone, buffer, sizeof(buffer)) == sizeof(buffer));
++        assert_se(streq(buffer, "hello"));
++}
++
+ DEFINE_TEST_MAIN(LOG_DEBUG);
