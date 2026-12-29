@@ -1,0 +1,19 @@
+Description: Raise authentication rate limits for TEST-46 users
+ TEST-46 performs many authentications in a short time and can hit the
+ default per-user rate limit. Configure both test users with a higher limit.
+Forwarded: no
+
+Index: systemd/test/units/testsuite-46.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-46.sh
++++ systemd/test/units/testsuite-46.sh
+@@ -51 +51,3 @@ NEWPASSWORD=xEhErW0ndafV4s homectl creat
+-           --luks-pbkdf-time-cost=1ms
++           --luks-pbkdf-time-cost=1ms \
++           --rate-limit-interval=1s \
++           --rate-limit-burst=1000
+@@ -152 +154,3 @@ if ! systemd-detect-virt -cq ; then
+-           --luks-pbkdf-time-cost=1ms
++           --luks-pbkdf-time-cost=1ms \
++           --rate-limit-interval=1s \
++           --rate-limit-burst=1000

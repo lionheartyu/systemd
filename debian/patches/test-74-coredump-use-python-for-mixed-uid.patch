@@ -1,0 +1,44 @@
+Description: Run TEST-74 mixed-UID coredump case in one Python process
+ A shell started with differing real and effective UIDs drops its effective
+ privilege. Use the upstream Python setresuid() test pattern and install
+ Python in the TEST-74 image so the coredump retains effective UID zero.
+Forwarded: no
+
+Index: systemd/test/TEST-74-AUX-UTILS/test.sh
+===================================================================
+--- systemd.orig/test/TEST-74-AUX-UTILS/test.sh
++++ systemd/test/TEST-74-AUX-UTILS/test.sh
+@@ -13,0 +14,5 @@ test_append_files() {
++    # The mixed-UID coredump test uses Python to keep its effective UID while
++    # changing only its real UID. Install the interpreter and its standard library.
++    image_install python3
++    inst_recursive "$(python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')"
++
+Index: systemd/test/units/testsuite-74.coredump.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-74.coredump.sh
++++ systemd/test/units/testsuite-74.coredump.sh
+@@ -192,2 +192,11 @@ printf '[Coredump]\nStorage=external' >/
+-setpriv --ruid="$TESTUSER_UID" --rgid="$(id -g testuser)" "$MAKE_DUMP_SCRIPT" "$CORE_TEST_BIN" "SIGTRAP" || :
+-timeout 30 bash -c "while [[ \$(coredumpctl list -q --no-legend $CORE_TEST_BIN \"COREDUMP_UID=$TESTUSER_UID\" | wc -l) -lt 1 ]]; do sleep 1; done"
++(
++    ulimit -c unlimited
++    python3 -c "
++import os, signal
++with open('/proc/self/comm', 'w') as f:
++    f.write('test-ruid-dump')
++os.setresuid($TESTUSER_UID, 0, 0)
++os.kill(os.getpid(), signal.SIGSEGV)
++"
++) || :
++timeout 30 bash -c "until [[ \$(coredumpctl list -q --no-legend COREDUMP_COMM=test-ruid-dump | wc -l) -ge 1 ]]; do sleep 1; done"
+@@ -195,2 +204,3 @@ rm -fv /run/systemd/coredump.conf.d/99-e
+-coredumpctl info "$CORE_TEST_BIN" "COREDUMP_UID=$TESTUSER_UID"
+-RUID_CORE="$(coredumpctl list -1 --field=COREDUMP_FILENAME "$CORE_TEST_BIN" "COREDUMP_UID=$TESTUSER_UID")"
++coredumpctl info COREDUMP_COMM=test-ruid-dump
++[[ "$(coredumpctl list -1 --field=COREDUMP_UID COREDUMP_COMM=test-ruid-dump)" == "$TESTUSER_UID" ]]
++RUID_CORE="$(coredumpctl list -1 --field=COREDUMP_FILENAME COREDUMP_COMM=test-ruid-dump)"
+@@ -199 +209,2 @@ test -s "$RUID_CORE"
+-(! "${UNPRIV_CMD[@]}" coredumpctl info "$CORE_TEST_BIN" "COREDUMP_UID=$TESTUSER_UID")
++(! "${UNPRIV_CMD[@]}" coredumpctl info COREDUMP_COMM=test-ruid-dump)
++(! "${UNPRIV_CMD[@]}" coredumpctl dump COREDUMP_COMM=test-ruid-dump >/dev/null)

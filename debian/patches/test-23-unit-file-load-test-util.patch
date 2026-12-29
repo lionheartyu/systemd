@@ -1,0 +1,13 @@
+Description: Load test helpers in TEST-23 state directory subtest
+ The nested StateDirectory checks use runas, which is defined in util.sh.
+ Source the helper before running those checks.
+Forwarded: no
+
+Index: systemd/test/units/testsuite-23.statedir.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-23.statedir.sh
++++ systemd/test/units/testsuite-23.statedir.sh
+@@ -8,0 +9,3 @@ set -o pipefail
++# shellcheck source=test/units/util.sh
++. "$(dirname "$0")"/util.sh
++

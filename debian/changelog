@@ -1,3 +1,32 @@
+systemd (255.2-4deepin105) unstable; urgency=medium
+
+  * fix-bsod-continuous-journal-updates.patch: Keep watching journal entries
+    appended after systemd-bsod starts in continuous mode. Limit
+    SD_JOURNAL_ASSUME_IMMUTABLE to one-shot mode so TEST-04 can observe the
+    emergency message emitted after the service starts.
+  * test-23-unit-file-load-test-util.patch: Load the shared test helpers in
+    TEST-23's StateDirectory test. The nested-directory regression cases
+    introduced by the earlier core backport call runas from util.sh.
+  * test-46-homed-relax-test-user-rate-limit.patch: Set a one-second interval
+    and a higher authentication burst limit for both TEST-46 users, so the
+    rapid authentication checks do not exhaust the default rate limit.
+  * test-74-coredump-use-python-for-mixed-uid.patch: Use Python setresuid()
+    to crash a process with a non-root real UID and root effective UID;
+    install Python in the test image. This preserves the credentials needed
+    to test coredump access after the earlier coredump backport.
+  * test-74-use-kernel-console-keymap.patch: Configure the TEST-74 image to
+    use the kernel console keymap when the host does not supply keymap files,
+    avoiding an unrelated failed vconsole unit in the test result.
+  * test-74-modules-load-avoid-busy-loop.patch: Use the dummy module for
+    modules-load checks instead of unloading loop, which can remain busy
+    while the test image uses loop devices.
+  * test-07-pid1-check-cpu-scheduling-with-chrt.patch: Install chrt in the
+    TEST-07 image and verify SCHED_FIFO with priority 10 through the kernel
+    scheduling API. This avoids reading /proc/self/sched, which is absent
+    when the test kernel lacks CONFIG_SCHED_DEBUG.
+
+ -- dongshengyuan <dongshengyuan@uniontech.com>  Tue, 29 Dec 2026 10:54:50 +0800
+
 systemd (255.2-4deepin104) unstable; urgency=medium
 
   * test-login-cover-null-inputs.patch: Check that seven login enum parsers

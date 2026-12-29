@@ -1,0 +1,58 @@
+Description: Avoid unloading the busy loop module in TEST-74
+ The test image can use loop devices while the modules-load test runs, so
+ unloading loop fails with EBUSY. Exercise the same loading, duplicate,
+ and invalid-entry cases with the dummy module, as upstream does.
+Forwarded: no
+
+Index: systemd/test/units/testsuite-74.modules-load.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-74.modules-load.sh
++++ systemd/test/units/testsuite-74.modules-load.sh
+@@ -21 +21 @@ fi
+-modprobe --all --resolve-alias loop dummy
++modprobe --all --resolve-alias dummy
+@@ -30,2 +30,2 @@ mkdir -p /run/modules-load.d/
+-modprobe -v --all --remove loop dummy
+-printf "loop\ndummy" >"$CONFIG_FILE"
++modprobe -v --all --remove dummy
++printf "dummy" >"$CONFIG_FILE"
+@@ -33 +32,0 @@ printf "loop\ndummy" >"$CONFIG_FILE"
+-grep -E "Inserted module .*loop" /tmp/out.log
+@@ -37,2 +36,2 @@ grep -E "Inserted module .*dummy" /tmp/o
+-modprobe -v --all --remove loop dummy
+-printf "loop\ndummy" >"$CONFIG_FILE"
++modprobe -v --all --remove dummy
++printf "dummy" >"$CONFIG_FILE"
+@@ -40 +38,0 @@ printf "loop\ndummy" >"$CONFIG_FILE"
+-grep -E "Inserted module .*loop" /tmp/out.log
+@@ -44 +42 @@ grep -E "Inserted module .*dummy" /tmp/o
+-modprobe -v --all --remove loop dummy
++modprobe -v --all --remove dummy
+@@ -47,4 +44,0 @@ cat >"$CONFIG_FILE" <<EOF
+-loop
+-loop
+-loop
+-    loop
+@@ -51,0 +46,3 @@ dummy
++dummy
++dummy
++    dummy
+@@ -58 +55 @@ dummy
+-loop
++dummy
+@@ -65 +61,0 @@ EOF
+-grep -E "^Inserted module .*loop" /tmp/out.log
+@@ -70 +66 @@ grep -E "^Failed to find module .*foo-ba
+-[[ "$(grep -Ec "^Inserted module" /tmp/out.log)" -eq 2 ]]
++[[ "$(grep -Ec "^Inserted module" /tmp/out.log)" -eq 1 ]]
+@@ -74 +70 @@ grep -E "^Failed to find module .*foo-ba
+-modprobe -v --all --remove loop dummy
++modprobe -v --all --remove dummy
+@@ -79 +75 @@ rm -fv "$CONFIG_FILE"
+-CMDLINE="ro root= modules_load= modules_load=, / = modules_load=foo-bar-baz,dummy modules_load=loop,loop,loop"
++CMDLINE="ro root= modules_load= modules_load=, / = modules_load=foo-bar-baz,dummy modules_load=dummy,dummy,dummy"
+@@ -81 +76,0 @@ SYSTEMD_PROC_CMDLINE="$CMDLINE" "$MODULE
+-grep -E "^Inserted module .*loop" /tmp/out.log
+@@ -85 +80 @@ grep -E "^Failed to find module .*foo-ba
+-[[ "$(grep -Ec "^Inserted module" /tmp/out.log)" -eq 2 ]]
++[[ "$(grep -Ec "^Inserted module" /tmp/out.log)" -eq 1 ]]

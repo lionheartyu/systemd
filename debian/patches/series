@@ -549,3 +549,10 @@ test-35-logind-reboot-parameter-container.patch
 fix-test-35-functional-coverage-marker-placement.patch
 fix-core-namespace-skip-absent-optional-mount.patch
 test-35-logind-drop-cross-uid-kill-assertions.patch
+test-23-unit-file-load-test-util.patch
+test-46-homed-relax-test-user-rate-limit.patch
+test-74-coredump-use-python-for-mixed-uid.patch
+test-74-use-kernel-console-keymap.patch
+test-74-modules-load-avoid-busy-loop.patch
+fix-bsod-continuous-journal-updates.patch
+test-07-pid1-check-cpu-scheduling-with-chrt.patch

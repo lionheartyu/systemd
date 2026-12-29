@@ -1,0 +1,25 @@
+Description: Check CPU scheduling through the scheduler API in TEST-07
+ /proc/self/sched is unavailable when CONFIG_SCHED_DEBUG is disabled, so
+ use chrt to verify the effective SCHED_FIFO policy and priority 10.
+ Install chrt in the test image for this assertion.
+Forwarded: no
+
+Index: systemd/test/TEST-07-PID1/test.sh
+===================================================================
+--- systemd.orig/test/TEST-07-PID1/test.sh
++++ systemd/test/TEST-07-PID1/test.sh
+@@ -39 +39 @@ EOF
+-    image_install logger socat
++    image_install chrt logger socat
+Index: systemd/test/units/testsuite-07.exec-context.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-07.exec-context.sh
++++ systemd/test/units/testsuite-07.exec-context.sh
+@@ -151,2 +151,2 @@ if ! systemd-detect-virt -cq; then
+-        -p CPUSchedulingPriority=5  # Actual prio: 94 (99 - prio)
+-        -p CPUSchedulingPriority=10 # Actual prio: 89 (99 - prio)
++        -p CPUSchedulingPriority=5
++        -p CPUSchedulingPriority=10
+@@ -156 +156 @@ if ! systemd-detect-virt -cq; then
+-        bash -xec 'grep -E "^policy\s*:\s*1$" /proc/self/sched; grep -E "^prio\s*:\s*89$" /proc/self/sched'
++        bash -xec 'scheduling="$(chrt -p 0)"; grep -qE "current scheduling policy: SCHED_FIFO$" <<<"$scheduling"; grep -qE "current scheduling priority: 10$" <<<"$scheduling"'

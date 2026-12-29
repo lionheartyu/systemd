@@ -1,0 +1,15 @@
+Description: Use the kernel keymap in TEST-74's console
+ The test image may not contain a loadable US keymap when the host does not
+ provide console keymap files. Prevent vconsole-setup from failing at boot,
+ so the failed-unit check in the machine-id subtest sees only test failures.
+Forwarded: no
+
+Index: systemd/test/TEST-74-AUX-UTILS/test.sh
+===================================================================
+--- systemd.orig/test/TEST-74-AUX-UTILS/test.sh
++++ systemd/test/TEST-74-AUX-UTILS/test.sh
+@@ -13,0 +14,4 @@ test_append_files() {
++    # The host may have no console keymap files. Keep the kernel keymap so
++    # vconsole-setup does not fail before the test checks failed units.
++    printf 'KEYMAP=@kernel\n' >"$workspace/etc/vconsole.conf"
++

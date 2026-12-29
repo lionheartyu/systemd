@@ -1,0 +1,13 @@
+Description: Watch journal updates while systemd-bsod runs continuously
+ The immutable journal flag can hide records appended after systemd-bsod
+ starts. Only use it for the one-shot mode; continuous mode must observe
+ new emergency messages. This follows the current upstream implementation.
+Forwarded: no
+
+Index: systemd/src/journal/bsod.c
+===================================================================
+--- systemd.orig/src/journal/bsod.c
++++ systemd/src/journal/bsod.c
+@@ -63 +63 @@ static int acquire_first_emergency_log_m
+-        r = sd_journal_open(&j, SD_JOURNAL_LOCAL_ONLY | SD_JOURNAL_ASSUME_IMMUTABLE);
++        r = sd_journal_open(&j, SD_JOURNAL_LOCAL_ONLY | (arg_continuous ? 0 : SD_JOURNAL_ASSUME_IMMUTABLE));
