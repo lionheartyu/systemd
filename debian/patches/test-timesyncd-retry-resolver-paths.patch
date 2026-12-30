@@ -1,0 +1,191 @@
+Index: systemd/src/timesync/test-timesync.c
+===================================================================
+--- systemd.orig/src/timesync/test-timesync.c
++++ systemd/src/timesync/test-timesync.c
+@@ -46,0 +47 @@ static int test_touch_file(const char *p
++static int test_touch_sync_marker(const char *path);
+@@ -58,0 +60 @@ static sd_resolve_query *test_sd_resolve
++#define touch test_touch_sync_marker
+@@ -75,0 +78 @@ static sd_resolve_query *test_sd_resolve
++#undef touch
+@@ -84,0 +88 @@ static usec_t test_touch_file_stamp;
++static unsigned test_touch_sync_marker_calls;
+@@ -96,0 +101,6 @@ static int test_touch_file(const char *p
++static int test_touch_sync_marker(const char *path) {
++        assert_se(streq(path, "/run/systemd/timesync/synchronized"));
++        test_touch_sync_marker_calls++;
++        return 0;
++}
++
+@@ -524,0 +535,110 @@ TEST(manager_connect_retry_paths) {
++TEST(manager_server_priority_and_address_failover) {
++        _cleanup_(manager_freep) Manager *m = NULL;
++        ServerName *runtime, *system, *link, *fallback;
++        ServerAddress *first, *second;
++        union sockaddr_union sa = {
++                .in = {
++                        .sin_family = AF_INET,
++                        .sin_port = htons(123),
++                        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
++                },
++        };
++
++        assert_se(manager_new(&m) == 0);
++        assert_se(server_name_new(m, &runtime, SERVER_RUNTIME, "runtime.example.org") == 0);
++        assert_se(server_name_new(m, &system, SERVER_SYSTEM, "system.example.org") == 0);
++        assert_se(server_name_new(m, &link, SERVER_LINK, "link.example.org") == 0);
++        assert_se(server_name_new(m, &fallback, SERVER_FALLBACK, "fallback.example.org") == 0);
++
++        assert_se(manager_connect(m) == 1);
++        assert_se(m->current_server_name == runtime);
++        manager_set_server_name(m, NULL);
++        manager_flush_server_names(m, SERVER_RUNTIME);
++        assert_se(manager_connect(m) == 1);
++        assert_se(m->current_server_name == system);
++        manager_set_server_name(m, NULL);
++        manager_flush_server_names(m, SERVER_SYSTEM);
++        assert_se(manager_connect(m) == 1);
++        assert_se(m->current_server_name == link);
++        manager_set_server_name(m, NULL);
++        manager_flush_server_names(m, SERVER_LINK);
++        assert_se(manager_connect(m) == 1);
++        assert_se(m->current_server_name == fallback);
++
++        manager_set_server_name(m, NULL);
++        manager_flush_server_names(m, SERVER_FALLBACK);
++        assert_se(server_name_new(m, &system, SERVER_SYSTEM, "127.0.0.1") == 0);
++        assert_se(server_address_new(system, &first, &sa, sizeof(sa.in)) == 0);
++        assert_se(server_address_new(system, &second, &sa, sizeof(sa.in)) == 0);
++        manager_set_server_address(m, first);
++        assert_se(manager_connect(m) == 1);
++        assert_se(m->current_server_address == second);
++        assert_se(m->pending);
++}
++
++TEST(manager_ntp_retries_and_timeout) {
++        _cleanup_(manager_freep) Manager *m = NULL;
++        _cleanup_close_ int server_fd = -EBADF;
++        ServerName *name;
++        ServerAddress *first, *second;
++        union sockaddr_union sa = {
++                .in = {
++                        .sin_family = AF_INET,
++                        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
++                },
++        };
++        socklen_t len = sizeof(sa.in);
++
++        server_fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
++        assert_se(server_fd >= 0);
++        assert_se(bind(server_fd, &sa.sa, len) == 0);
++        assert_se(getsockname(server_fd, &sa.sa, &len) == 0);
++        assert_se(manager_new(&m) == 0);
++        assert_se(server_name_new(m, &name, SERVER_SYSTEM, "127.0.0.1") == 0);
++        assert_se(server_address_new(name, &first, &sa, len) == 0);
++        assert_se(server_address_new(name, &second, &sa, len) == 0);
++        manager_set_server_address(m, first);
++        assert_se(manager_begin(m) == 0);
++        assert_se(m->retry_interval == NTP_RETRY_INTERVAL_MIN_USEC);
++        assert_se(m->missed_replies == NTP_MAX_MISSED_REPLIES + 1);
++        assert_se(m->event_timeout);
++
++        assert_se(manager_timer(m->event_timer, 0, m) == 0);
++        assert_se(m->retry_interval > NTP_RETRY_INTERVAL_MIN_USEC);
++        assert_se(m->missed_replies == NTP_MAX_MISSED_REPLIES + 2);
++        assert_se(m->event_timeout);
++        assert_se(manager_timeout(m->event_timeout, 0, m) == 1);
++        assert_se(m->current_server_address == second);
++        assert_se(m->pending);
++}
++
++TEST(manager_resolved_address_validation) {
++        _cleanup_(json_variant_unrefp) JsonVariant *v = NULL;
++        ResolveAddress a = {};
++        int ifindex = 7;
++
++        assert_se(json_parse("[127,0,0,1]", 0, &v, NULL, NULL) >= 0);
++        assert_se(json_dispatch_resolve_address("address", v, 0, &a) == 0);
++        assert_se(a.address_size == 4);
++        assert_se(a.address.bytes[0] == 127 && a.address.bytes[3] == 1);
++        v = json_variant_unref(v);
++
++        assert_se(json_parse("[1,2,3]", 0, &v, NULL, NULL) >= 0);
++        assert_se(json_dispatch_resolve_address("address", v, 0, &a) < 0);
++        v = json_variant_unref(v);
++        assert_se(json_parse("[1,2,3,256]", 0, &v, NULL, NULL) >= 0);
++        assert_se(json_dispatch_resolve_address("address", v, 0, &a) < 0);
++        v = json_variant_unref(v);
++        assert_se(json_parse("[1,2,3,\"bad\"]", 0, &v, NULL, NULL) >= 0);
++        assert_se(json_dispatch_resolve_address("address", v, 0, &a) < 0);
++        v = json_variant_unref(v);
++        assert_se(json_parse("null", 0, &v, NULL, NULL) >= 0);
++        assert_se(json_dispatch_resolve_address("address", v, 0, &a) < 0);
++        assert_se(json_dispatch_nullable_int("ifindex", v, 0, &ifindex) == 0);
++        assert_se(ifindex == 7);
++        v = json_variant_unref(v);
++        assert_se(json_parse("11", 0, &v, NULL, NULL) >= 0);
++        assert_se(json_dispatch_nullable_int("ifindex", v, 0, &ifindex) == 0);
++        assert_se(ifindex == 11);
++}
++
+@@ -971,0 +1092,60 @@ TEST(manager_ntp_request_response) {
++}
++
++TEST(manager_ntp_success_updates_sync_state) {
++        _cleanup_(manager_freep) Manager *m = NULL;
++        _cleanup_close_ int server_fd = -EBADF;
++        struct sockaddr_in client_address = {};
++        socklen_t client_address_len = sizeof(client_address);
++        union sockaddr_union server_address = {
++                .in = {
++                        .sin_family = AF_INET,
++                        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
++                },
++        };
++        socklen_t server_address_len = sizeof(server_address.in);
++        struct ntp_msg request, response = {
++                .field = NTP_FIELD(0, 4, NTP_MODE_SERVER),
++                .stratum = 2,
++                .precision = -20,
++        };
++        ServerName name;
++        ServerAddress address;
++        char name_string[] = "loopback-test";
++        unsigned previous_clock_calls, previous_file_calls, previous_marker_calls;
++
++        server_fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
++        assert_se(server_fd >= 0);
++        assert_se(bind(server_fd, &server_address.sa, server_address_len) == 0);
++        assert_se(getsockname(server_fd, &server_address.sa, &server_address_len) == 0);
++        assert_se(manager_new(&m) == 0);
++        name = (ServerName) { .manager = m, .type = SERVER_SYSTEM, .string = name_string };
++        address = (ServerAddress) {
++                .name = &name,
++                .sockaddr = server_address,
++                .socklen = server_address_len,
++        };
++        m->current_server_name = &name;
++        m->current_server_address = &address;
++        m->poll_resync = true;
++        m->save_time_interval_usec = USEC_INFINITY;
++        previous_clock_calls = test_clock_adjtime_calls;
++        previous_file_calls = test_touch_file_calls;
++        previous_marker_calls = test_touch_sync_marker_calls;
++
++        assert_se(test_ntp_start_exchange(m, server_fd, &request, &client_address, &client_address_len) == sizeof(request));
++        response.origin_time = request.trans_time;
++        response.recv_time.sec = test_ntp_current_timestamp();
++        response.trans_time.sec = response.recv_time.sec;
++        assert_se(sendto(server_fd, &response, sizeof(response), 0,
++                         (struct sockaddr*) &client_address, client_address_len) == sizeof(response));
++        assert_se(manager_receive_response(m->event_receive, m->server_socket, EPOLLIN, m) == 0);
++        assert_se(!m->pending);
++        assert_se(m->synchronized);
++        assert_se(m->talking);
++        assert_se(m->packet_count == 1);
++        assert_se(!m->spike);
++        assert_se(test_clock_adjtime_calls == previous_clock_calls + 1);
++        assert_se(test_touch_file_calls == previous_file_calls + 1);
++        assert_se(test_touch_sync_marker_calls == previous_marker_calls + 1);
++        assert_se(m->save_on_exit);
++        assert_se(m->event_timer);

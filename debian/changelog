@@ -1,3 +1,36 @@
+systemd (255.2-4deepin107) unstable; urgency=medium
+
+  * Expand timesyncd unit and TEST-45 integration coverage:
+    - test-timesyncd-manager-server-coverage.patch: Exercise configuration
+      parsing and validation, server list and address lifecycle, connection
+      selection, network and resolver events, retry timers, clock adjustment,
+      poll interval changes, and NTP request and response validation. Add the
+      test include path needed to compile the manager implementation with
+      controlled dependencies and prevent clock changes on the test host.
+    - test-timesyncd-retry-resolver-paths.patch: Check runtime, system, link,
+      and fallback server priority and address failover; verify retransmission,
+      timeout handling, resolved address validation, and successful NTP
+      synchronization, including the clock and sync marker updates.
+    - test-timesyncd-response-state.patch: Check that retransmission changes
+      the request nonce, rejected replies leave synchronization state intact,
+      socket errors clean up the connection, and accepted leap-second replies
+      request the corresponding clock adjustment.
+    - test-timesyncd-config-resolve.patch: In TEST-45, verify configured NTP
+      servers, root distance, and poll intervals through D-Bus. Check that
+      foo.localhost resolves through systemd-resolved and that resolution
+      falls back to getaddrinfo when resolved is stopped. Use a local fallback
+      server and stop timesyncd between cases to avoid exhausting its
+      connection rate limit in an offline test image.
+    - test-timesyncd-functional-coverage-markers.patch: Map existing unit and
+      TEST-45 checks to the 64-point timesyncd feature inventory.
+    - test-timesyncd-complete-functional-assertions.patch: Extend unit tests
+      for the 15 previously partial scenarios, including mixed valid and
+      invalid link servers, a new NTP request after a clock change, rejected
+      replies, clock adjustment modes, and synchronization state updates.
+      The inventory records 61 fully covered and three uncovered points.
+
+ -- dongshengyuan <dongshengyuan@uniontech.com>  Wed, 30 Dec 2026 09:52:28 +0800
+
 systemd (255.2-4deepin106) unstable; urgency=medium
 
   * Add regression tests for previously backported fixes:

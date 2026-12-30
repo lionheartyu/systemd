@@ -1,0 +1,288 @@
+Index: systemd/src/timesync/test-timesync.c
+===================================================================
+--- systemd.orig/src/timesync/test-timesync.c
++++ systemd/src/timesync/test-timesync.c
+@@ -253,12 +253,17 @@ TEST(config_parse_servers) {
+                                        "NTP", SERVER_SYSTEM, "", NULL, m) == 0);
+         assert_server_names(m->system_servers, STRV_MAKE_EMPTY);
+
+-        /* functional-coverage: F006 partial */
++        /* functional-coverage: F006 full */
+         assert_se(config_parse_servers(NULL, "test-timesync.conf", 3, NULL, 0,
+                                        "NTP", SERVER_SYSTEM, "broken\\", NULL, m) == 0);
+         assert_server_names(m->system_servers, STRV_MAKE_EMPTY);
+-
+         assert_se(config_parse_servers(NULL, "test-timesync.conf", 4, NULL, 0,
++                                       "NTP", SERVER_SYSTEM, "valid.example.org", NULL, m) == 0);
++        assert_se(config_parse_servers(NULL, "test-timesync.conf", 5, NULL, 0,
++                                       "NTP", SERVER_SYSTEM, "broken\\", NULL, m) == 0);
++        assert_server_names(m->system_servers, STRV_MAKE("valid.example.org"));
++
++        assert_se(config_parse_servers(NULL, "test-timesync.conf", 6, NULL, 0,
+                                        "FallbackNTP", SERVER_FALLBACK, "fallback.example.org", NULL, m) == 0);
+         /* functional-coverage: F007 full */
+         assert_server_names(m->fallback_servers, STRV_MAKE("fallback.example.org"));
+@@ -431,11 +436,18 @@ TEST(manager_link_server_reconciliation)
+         assert_server_names(m->link_servers, STRV_MAKE("two.example.org"));
+
+         strv_free(test_network_ntp_servers);
++        test_network_ntp_servers = strv_new("invalid..example.org", "two.example.org", "three.example.org");
++        assert_se(test_network_ntp_servers);
++        assert_se(manager_network_read_link_servers(m) == 1);
++        /* functional-coverage: F024 full */
++        assert_server_names(m->link_servers, STRV_MAKE("two.example.org", "three.example.org"));
++
++        strv_free(test_network_ntp_servers);
+         test_network_ntp_servers = strv_new("invalid..example.org");
+         assert_se(test_network_ntp_servers);
+         assert_se(manager_network_read_link_servers(m) == 1);
+-        /* functional-coverage: F024 partial */
+         assert_se(!m->link_servers);
++        assert_se(!m->current_server_name);
+
+         test_network_ntp_error = -EIO;
+         /* functional-coverage: F025 full */
+@@ -484,8 +496,10 @@ TEST(manager_resolver_paths) {
+         assert_se(m->current_server_name == &second);
+         assert_se(test_resolve_callback);
+         assert_se(test_resolve_callback(test_resolve_query, EAI_NONAME, NULL, test_resolve_userdata) == 0);
+-        /* functional-coverage: F028 partial */
++        /* functional-coverage: F028 full */
+         assert_se(!m->current_server_name);
++        assert_se(!m->current_server_address);
++        assert_se(!m->pending);
+
+         /* Unsupported address families are skipped while usable results are retained. */
+         assert_se(server_name_new(m, &configured, SERVER_SYSTEM, "resolver.example.org") == 0);
+@@ -535,8 +549,10 @@ TEST(manager_connect_retry_paths) {
+         ratelimit_reset(&m->ratelimit);
+         assert_se(manager_connect(m) == 0);
+         assert_se(manager_connect(m) == 0);
+-        /* functional-coverage: F038 partial */
++        /* functional-coverage: F038 full */
+         assert_se(m->event_retry);
++        assert_se(!m->pending);
++        assert_se(!manager_is_connected(m));
+
+         manager_disconnect(m);
+         m->event_retry = sd_event_source_unref(m->event_retry);
+@@ -662,7 +678,7 @@ TEST(manager_resolved_address_validation
+         v = json_variant_unref(v);
+
+         assert_se(json_parse("[1,2,3]", 0, &v, NULL, NULL) >= 0);
+-        /* functional-coverage: F032 partial */
++        /* functional-coverage: F032 full */
+         assert_se(json_dispatch_resolve_address("address", v, 0, &a) < 0);
+         v = json_variant_unref(v);
+         assert_se(json_parse("[1,2,3,256]", 0, &v, NULL, NULL) >= 0);
+@@ -673,6 +689,8 @@ TEST(manager_resolved_address_validation
+         v = json_variant_unref(v);
+         assert_se(json_parse("null", 0, &v, NULL, NULL) >= 0);
+         assert_se(json_dispatch_resolve_address("address", v, 0, &a) < 0);
++        assert_se(a.address_size == 4);
++        assert_se(a.address.bytes[0] == 127 && a.address.bytes[3] == 1);
+         assert_se(json_dispatch_nullable_int("ifindex", v, 0, &ifindex) == 0);
+         assert_se(ifindex == 7);
+         v = json_variant_unref(v);
+@@ -731,6 +749,16 @@ TEST(manager_network_event_paths) {
+
+ TEST(manager_timers_and_clock_watch) {
+         _cleanup_(manager_freep) Manager *m = NULL;
++        _cleanup_close_ int server_fd = -EBADF;
++        union sockaddr_union server_address = {
++                .in = {
++                        .sin_family = AF_INET,
++                        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
++                },
++        };
++        socklen_t server_address_len = sizeof(server_address.in);
++        struct timeval timeout = { .tv_sec = 2 };
++        struct ntp_msg request;
+
+         assert_se(manager_new(&m) == 0);
+         assert_se(manager_begin(m) == -EHOSTUNREACH);
+@@ -746,23 +774,37 @@ TEST(manager_timers_and_clock_watch) {
+         assert_se(manager_clock_watch_setup(m) == 0);
+         assert_se(m->event_clock_watch);
+         m->jumped = true;
+-        /* functional-coverage: F044 partial */
++        /* functional-coverage: F044 full */
+         assert_se(manager_clock_watch(m->event_clock_watch, -1, 0, m) == 0);
+         assert_se(!m->jumped);
++        assert_se(!m->poll_resync);
+
+-        char name_string[] = "clock-watch.example.org";
++        server_fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
++        assert_se(server_fd >= 0);
++        assert_se(setsockopt(server_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
++        assert_se(bind(server_fd, &server_address.sa, server_address_len) == 0);
++        assert_se(getsockname(server_fd, &server_address.sa, &server_address_len) == 0);
++
++        char name_string[] = "127.0.0.1";
+         ServerName name = { .manager = m, .type = SERVER_SYSTEM, .string = name_string };
+-        ServerAddress address = { .name = &name };
+-        address.sockaddr.sa.sa_family = AF_UNSPEC;
+-        address.socklen = sizeof(struct sockaddr);
++        ServerAddress address = {
++                .name = &name,
++                .sockaddr = server_address,
++                .socklen = server_address_len,
++        };
+         m->current_server_name = &name;
+         m->current_server_address = &address;
+         m->jumped = false;
+         assert_se(manager_clock_watch(m->event_clock_watch, -1, 0, m) == 0);
++        assert_se(m->poll_resync);
++        assert_se(recvfrom(server_fd, &request, sizeof(request), 0, NULL, NULL) == sizeof(request));
++        assert_se(NTP_FIELD_MODE(request.field) == NTP_MODE_CLIENT);
++        assert_se(m->pending);
+ }
+
+ TEST(manager_save_time) {
+         _cleanup_(manager_freep) Manager *m = NULL;
++        int enabled;
+
+         assert_se(manager_new(&m) == 0);
+         test_touch_file_calls = 0;
+@@ -785,9 +827,11 @@ TEST(manager_save_time) {
+         assert_se(manager_save_time_and_rearm(m, 5678) == 0);
+         assert_se(test_touch_file_stamp == 5678);
+         assert_se(manager_save_time_handler(m->event_save_time, 0, m) == 0);
+-        /* functional-coverage: F046 partial */
++        /* functional-coverage: F046 full */
+         assert_se(test_touch_file_calls == 3);
+         assert_se(test_touch_file_stamp == USEC_INFINITY);
++        assert_se(sd_event_source_get_enabled(m->event_save_time, &enabled) >= 0);
++        assert_se(enabled == SD_EVENT_ONESHOT);
+ }
+
+ TEST(server_event_failure_is_nonfatal) {
+@@ -817,11 +861,11 @@ TEST(manager_time_adjustment) {
+
+         assert_se(manager_adjust_clock(m, 0.25, 1) == 0);
+         assert_se(test_clock_adjtime_calls == 1);
+-        /* functional-coverage: F047 partial */
++        /* functional-coverage: F047 full */
+         assert_se(test_clock_adjtime_last.modes & ADJ_OFFSET);
+-        /* functional-coverage: F048 partial */
+         assert_se(!(test_clock_adjtime_last.modes & ADJ_SETOFFSET));
+         assert_se(test_clock_adjtime_last.offset == 250 * NSEC_PER_MSEC);
++        assert_se(test_clock_adjtime_last.constant == 2);
+         assert_se(test_clock_adjtime_last.status & STA_PLL);
+         assert_se(test_clock_adjtime_last.status & STA_UNSYNC);
+         assert_se(test_clock_adjtime_last.status & STA_INS);
+@@ -831,9 +875,11 @@ TEST(manager_time_adjustment) {
+         m->jumped = false;
+         assert_se(manager_adjust_clock(m, -0.5, -1) == 0);
+         assert_se(test_clock_adjtime_calls == 2);
++        /* functional-coverage: F048 full */
+         assert_se(test_clock_adjtime_last.modes & ADJ_SETOFFSET);
+         assert_se(test_clock_adjtime_last.time.tv_sec == -1);
+         assert_se(test_clock_adjtime_last.time.tv_usec == 500 * NSEC_PER_MSEC);
++        assert_se(!(test_clock_adjtime_last.modes & ADJ_OFFSET));
+         assert_se(test_clock_adjtime_last.status & STA_DEL);
+         assert_se(!(test_clock_adjtime_last.status & STA_UNSYNC));
+         assert_se(m->jumped);
+@@ -878,8 +924,10 @@ TEST(manager_spike_and_poll_adjustment)
+         m->samples[0] = (typeof(m->samples[0])) { .offset = 0.0, .delay = 0.01 };
+         for (unsigned i = 1; i < ELEMENTSOF(m->samples); i++)
+                 m->samples[i] = (typeof(m->samples[0])) {};
+-        /* functional-coverage: F050 partial */
++        /* functional-coverage: F050 full */
+         assert_se(manager_sample_spike_detection(m, 0.2, 1.0)); /* worse than best sample */
++        assert_se(m->packet_count == 4);
++        assert_se(m->samples_jitter > 0);
+
+         m->packet_count = 3;
+         m->samples_idx = 0;
+@@ -975,8 +1023,9 @@ TEST(manager_receive_validation_paths) {
+         /* Socket errors and malformed packet lengths disconnect cleanly. */
+         assert_se(manager_receive_response(m->event_receive, m->server_socket, EPOLLERR, m) == 0);
+         assert_se(m->server_socket < 0);
+-        /* functional-coverage: F053 partial */
++        /* functional-coverage: F053 full */
+         assert_se(!m->event_receive);
++        assert_se(!manager_is_connected(m));
+         test_ntp_prepare_manager(m, &name, &address);
+         assert_se(test_ntp_start_exchange(m, server_fd, &request, &client_address, &client_address_len) == sizeof(request));
+         assert_se(write(pipe_write, "x", 1) == 1);
+@@ -1003,8 +1052,9 @@ TEST(manager_receive_validation_paths) {
+         assert_se(manager_receive_response(m->event_receive, m->server_socket, EPOLLIN, m) == 0);
+         assert_se(m->pending);
+         assert_se(m->server_socket >= 0);
+-        /* functional-coverage: F055 partial */
++        /* functional-coverage: F055 full */
+         assert_se(!m->synchronized);
++        assert_se(!m->current_server_address);
+
+         /* Exercise missing timestamps and replies that arrived before a request. */
+         test_ntp_prepare_manager(m, &name, &address);
+@@ -1060,7 +1110,7 @@ TEST(manager_receive_validation_paths) {
+         response.recv_time.sec = 0;
+         response.trans_time.sec = 0;
+         SEND_RESPONSE();
+-        /* functional-coverage: F058 partial */
++        /* functional-coverage: F058 full */
+         ASSERT_REJECTED();
+
+         START_RESPONSE();
+@@ -1069,12 +1119,27 @@ TEST(manager_receive_validation_paths) {
+         ASSERT_REJECTED();
+
+         START_RESPONSE();
++        response.stratum = 16;
++        SEND_RESPONSE();
++        ASSERT_REJECTED();
++
++        START_RESPONSE();
++        response.field = NTP_FIELD(NTP_LEAP_NOTINSYNC, 4, NTP_MODE_SERVER);
++        SEND_RESPONSE();
++        ASSERT_REJECTED();
++
++        START_RESPONSE();
+         response.stratum = 2;
+         response.field = NTP_FIELD(0, 2, NTP_MODE_SERVER);
+         SEND_RESPONSE();
+         ASSERT_REJECTED();
+
+         START_RESPONSE();
++        response.field = NTP_FIELD(0, 5, NTP_MODE_SERVER);
++        SEND_RESPONSE();
++        ASSERT_REJECTED();
++
++        START_RESPONSE();
+         response.field = NTP_FIELD(0, 4, NTP_MODE_CLIENT);
+         SEND_RESPONSE();
+         ASSERT_REJECTED();
+@@ -1095,8 +1160,9 @@ TEST(manager_receive_validation_paths) {
+         unsigned previous_clock_calls = test_clock_adjtime_calls;
+         SEND_RESPONSE();
+         assert_se(test_clock_adjtime_calls == previous_clock_calls + 1);
+-        /* functional-coverage: F059 partial */
++        /* functional-coverage: F059 full */
+         assert_se(test_clock_adjtime_last.status & STA_INS);
++        assert_se(!(test_clock_adjtime_last.status & STA_DEL));
+
+         START_RESPONSE();
+         response.field = NTP_FIELD(NTP_LEAP_MINUSSEC, 4, NTP_MODE_SERVER);
+@@ -1107,6 +1173,7 @@ TEST(manager_receive_validation_paths) {
+         SEND_RESPONSE();
+         assert_se(test_clock_adjtime_calls == previous_clock_calls + 1);
+         assert_se(test_clock_adjtime_last.status & STA_DEL);
++        assert_se(!(test_clock_adjtime_last.status & STA_INS));
+
+ #undef ASSERT_REJECTED
+ #undef SEND_RESPONSE
+@@ -1237,10 +1304,11 @@ TEST(manager_ntp_success_updates_sync_st
+         assert_se(!m->spike);
+         assert_se(test_clock_adjtime_calls == previous_clock_calls + 1);
+         assert_se(test_touch_file_calls == previous_file_calls + 1);
+-        /* functional-coverage: F060 partial */
++        /* functional-coverage: F060 full */
+         assert_se(test_touch_sync_marker_calls == previous_marker_calls + 1);
+         assert_se(m->save_on_exit);
+         assert_se(m->event_timer);
++        assert_se(m->ntpmsg.stratum == 2);
+ }
+
+ DEFINE_TEST_MAIN(LOG_DEBUG);

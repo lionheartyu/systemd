@@ -1,0 +1,55 @@
+Index: systemd/test/units/testsuite-45.sh
+===================================================================
+--- systemd.orig/test/units/testsuite-45.sh
++++ systemd/test/units/testsuite-45.sh
+@@ -349,0 +350 @@ teardown_timesyncd_resolve() {
++    rm -f /etc/systemd/timesyncd.conf.d/90-test-timesyncd-resolve.conf
+@@ -373,0 +375,6 @@ EOF
++    mkdir -p /etc/systemd/timesyncd.conf.d
++    cat >/etc/systemd/timesyncd.conf.d/90-test-timesyncd-resolve.conf <<EOF
++[Time]
++NTP=
++FallbackNTP=127.0.0.1
++EOF
+@@ -387 +394,3 @@ EOF
+-    assert_timesyncd_log "$cursor" "Selected address"
++    assert_timesyncd_log "$cursor" "Resolved address .* for foo.localhost"
++    ! journalctl -q -u systemd-timesyncd.service --after-cursor="$(<"$cursor")" \
++        --grep "Failed to connect to systemd-resolved, using getaddrinfo" >/dev/null
+@@ -396,0 +406,36 @@ EOF
++}
++
++teardown_timesyncd_config() {
++    rm -f /etc/systemd/timesyncd.conf.d/90-test-timesyncd.conf
++    systemctl stop systemd-timesyncd
++}
++
++testcase_timesyncd_config() {
++    local path=/org/freedesktop/timesync1 interface=org.freedesktop.timesync1.Manager
++    local dropin=/etc/systemd/timesyncd.conf.d/90-test-timesyncd.conf
++
++    if systemd-detect-virt -cq; then
++        echo "This test case requires a VM, skipping..."
++        return 0
++    fi
++
++    mkdir -p "$(dirname "$dropin")"
++    trap teardown_timesyncd_config EXIT
++    cat >"$dropin" <<EOF
++[Time]
++NTP=127.0.0.1 127.0.0.2
++RootDistanceMaxSec=7
++PollIntervalMinSec=32
++PollIntervalMaxSec=128
++ConnectionRetrySec=5
++EOF
++    systemctl unmask systemd-timesyncd
++    systemctl restart systemd-timesyncd
++
++    [[ "$(busctl get-property org.freedesktop.timesync1 "$path" "$interface" SystemNTPServers)" == 'as 2 "127.0.0.1" "127.0.0.2"' ]]
++    [[ "$(busctl get-property org.freedesktop.timesync1 "$path" "$interface" RootDistanceMaxUSec)" == 't 7000000' ]]
++    [[ "$(busctl get-property org.freedesktop.timesync1 "$path" "$interface" PollIntervalMinUSec)" == 't 32000000' ]]
++    [[ "$(busctl get-property org.freedesktop.timesync1 "$path" "$interface" PollIntervalMaxUSec)" == 't 128000000' ]]
++
++    teardown_timesyncd_config
++    trap - EXIT

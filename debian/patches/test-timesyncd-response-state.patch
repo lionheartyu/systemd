@@ -1,0 +1,61 @@
+Index: systemd/src/timesync/test-timesync.c
+===================================================================
+--- systemd.orig/src/timesync/test-timesync.c
++++ systemd/src/timesync/test-timesync.c
+@@ -590,0 +591 @@ TEST(manager_ntp_retries_and_timeout) {
++        struct ntp_ts first_nonce;
+@@ -604,0 +606 @@ TEST(manager_ntp_retries_and_timeout) {
++        first_nonce = m->request_nonce;
+@@ -606,0 +609 @@ TEST(manager_ntp_retries_and_timeout) {
++        assert_se(memcmp(&first_nonce, &m->request_nonce, sizeof(first_nonce)) != 0);
+@@ -910,0 +914 @@ TEST(manager_receive_validation_paths) {
++        m->synchronized = false;
+@@ -925,0 +930,2 @@ TEST(manager_receive_validation_paths) {
++        assert_se(m->server_socket < 0);
++        assert_se(!m->event_receive);
+@@ -929,0 +936,2 @@ TEST(manager_receive_validation_paths) {
++        assert_se(m->server_socket < 0);
++        assert_se(!m->event_receive);
+@@ -937,0 +946,2 @@ TEST(manager_receive_validation_paths) {
++        assert_se(m->server_socket < 0);
++        assert_se(!m->event_receive);
+@@ -944,0 +955,3 @@ TEST(manager_receive_validation_paths) {
++        assert_se(m->pending);
++        assert_se(m->server_socket >= 0);
++        assert_se(!m->synchronized);
+@@ -960,0 +974,2 @@ TEST(manager_receive_validation_paths) {
++        assert_se(!m->pending);
++        assert_se(m->server_socket >= 0);
+@@ -968,0 +984,2 @@ TEST(manager_receive_validation_paths) {
++        assert_se(m->pending);
++        assert_se(!m->synchronized);
+@@ -983,0 +1001,5 @@ TEST(manager_receive_validation_paths) {
++#define ASSERT_REJECTED() do { \
++                assert_se(!m->synchronized); \
++                assert_se(m->server_socket < 0); \
++                assert_se(!m->event_receive); \
++        } while (0)
+@@ -988,0 +1011 @@ TEST(manager_receive_validation_paths) {
++        ASSERT_REJECTED();
+@@ -992,0 +1016 @@ TEST(manager_receive_validation_paths) {
++        ASSERT_REJECTED();
+@@ -997,0 +1022 @@ TEST(manager_receive_validation_paths) {
++        ASSERT_REJECTED();
+@@ -1001,0 +1027 @@ TEST(manager_receive_validation_paths) {
++        ASSERT_REJECTED();
+@@ -1006,0 +1033 @@ TEST(manager_receive_validation_paths) {
++        ASSERT_REJECTED();
+@@ -1013,0 +1041,2 @@ TEST(manager_receive_validation_paths) {
++        m->poll_resync = true;
++        unsigned previous_clock_calls = test_clock_adjtime_calls;
+@@ -1014,0 +1044,2 @@ TEST(manager_receive_validation_paths) {
++        assert_se(test_clock_adjtime_calls == previous_clock_calls + 1);
++        assert_se(test_clock_adjtime_last.status & STA_INS);
+@@ -1019,0 +1051,2 @@ TEST(manager_receive_validation_paths) {
++        m->poll_resync = true;
++        previous_clock_calls = test_clock_adjtime_calls;
+@@ -1020,0 +1054,2 @@ TEST(manager_receive_validation_paths) {
++        assert_se(test_clock_adjtime_calls == previous_clock_calls + 1);
++        assert_se(test_clock_adjtime_last.status & STA_DEL);
+@@ -1021,0 +1057 @@ TEST(manager_receive_validation_paths) {
++#undef ASSERT_REJECTED

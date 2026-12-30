@@ -564,3 +564,9 @@ test-data-fd-util-memfd-clone-cloexec.patch
 test-socket-util-unix-address-length.patch
 test-72-sysupdate-reject-matchpattern-suffix.patch
 test-07-namespace-skip-absent-optional-path.patch
+test-timesyncd-manager-server-coverage.patch
+test-timesyncd-retry-resolver-paths.patch
+test-timesyncd-response-state.patch
+test-timesyncd-config-resolve.patch
+test-timesyncd-functional-coverage-markers.patch
+test-timesyncd-complete-functional-assertions.patch
